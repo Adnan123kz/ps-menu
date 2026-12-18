@@ -1,0 +1,41 @@
+// Bloqueo del mando: los juegos dejan de ver el DualSense real y ven un mando
+// "copia" (Xbox o PS4) que PS Menu controla. Con el menú abierto, la copia se
+// queda quieta, así el juego no recibe los botones del menú.
+//
+// Usa dos drivers gratuitos: HidHide (esconde el mando real) y ViGEmBus (crea
+// el mando copia). Con HidHide moderno el mando se esconde "mientras PS Menu
+// esté abierto": si PS Menu se cierra o se cuelga, el mando real vuelve solo.
+#pragma once
+#include <string>
+
+#include "dualsense.h"
+
+namespace blocker {
+
+enum class PadType { Xbox = 0, PS4 = 1 };
+
+// Texto con qué drivers están instalados (para el registro y Ajustes).
+std::wstring DriverReport();
+
+void SetLogger(void (*log)(const std::wstring&));
+
+// Al arrancar: deshace lo que hubiera dejado una versión anterior que se cerrara mal.
+void CleanupLeftovers();
+
+// Activa el bloqueo. Si falla, message explica por qué (en español, corto).
+bool Enable(PadType type, std::wstring& message);
+void Disable();
+bool Enabled();
+
+// Avisar cuando el menú se abre o se cierra.
+void SetMenuOpen(bool open);
+
+// Llamar tras buscar mandos: esconde también los que se acaban de conectar.
+void Refresh();
+
+// Recibe cada mensaje del mando real (se registra en input::SetPadListener).
+void OnPadState(const ds::PadState& s);
+
+std::wstring StatusText();  // "" si está apagado
+
+}  // namespace blocker

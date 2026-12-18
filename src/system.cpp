@@ -1,0 +1,304 @@
+#include "system.h"
+
+#include <dwmapi.h>
+#include <shlobj.h>
+
+#include <cwctype>
+#include <initializer_list>
+#include <vector>
+
+#include "audio.h"  // FriendlyExeName
+
+namespace sys {
+namespace {
+
+void SendKey(WORD vk, bool up) {
+    INPUT in = {};
+    in.type = INPUT_KEYBOARD;
+    in.ki.wVk = vk;
+    in.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
+    in.ki.dwFlags = up ? KEYEVENTF_KEYUP : 0;
+    switch (vk) {
+        case VK_LWIN:
+        case VK_RWIN:
+        case VK_SNAPSHOT:
+        case VK_MEDIA_PLAY_PAUSE:
+        case VK_MEDIA_NEXT_TRACK:
+        case VK_MEDIA_PREV_TRACK:
+        case VK_RMENU:
+        case VK_RCONTROL:
+            in.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+            break;
+    }
+    SendInput(1, &in, sizeof(INPUT));
+}
+
+// Pulsa las teclas en orden y las suelta al revés (un atajo como Alt+F10).
+void Chord(std::initializer_list<WORD> keys) {
+    std::vector<WORD> v(keys);
+    for (WORD k : v) {
+        SendKey(k, false);
+        ::Sleep(15);
+    }
+    ::Sleep(40);
+    for (auto it = v.rbegin(); it != v.rend(); ++it) {
+        SendKey(*it, true);
+        ::Sleep(15);
+    }
+}
+
+std::wstring ProcessPath(DWORD pid) {
+    std::wstring path;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) return path;
+    wchar_t buf[MAX_PATH];
+    DWORD size = MAX_PATH;
+    if (QueryFullProcessImageNameW(proc, 0, buf, &size)) path = buf;
+    CloseHandle(proc);
+    return path;
+}
+
+std::wstring Lower(std::wstring s) {
+    for (auto& c : s) c = static_cast<wchar_t>(towlower(c));
+    return s;
+}
+
+std::wstring FileName(const std::wstring& path) {
+    size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? path : path.substr(slash + 1);
+}
+
+bool IsCloaked(HWND h) {
+    DWORD cloaked = 0;
+    return SUCCEEDED(DwmGetWindowAttribute(h, 14 /* DWMWA_CLOAKED */, &cloaked, sizeof(cloaked))) &&
+           cloaked != 0;
+}
+
+BOOL CALLBACK EnumProc(HWND h, LPARAM lp) {
+    auto* out = reinterpret_cast<std::vector<WindowInfo>*>(lp);
+    if (!IsWindowVisible(h)) return TRUE;
+    if (GetWindow(h, GW_OWNER) != nullptr) return TRUE;
+    LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    if (ex & WS_EX_TOOLWINDOW) return TRUE;
+    if (IsCloaked(h)) return TRUE;
+    if (GetWindowTextLengthW(h) == 0) return TRUE;
+    if (IsShellWindow(h)) return TRUE;
+    WindowInfo w = Describe(h);
+    if (w.pid == GetCurrentProcessId()) return TRUE;
+    out->push_back(w);
+    return TRUE;
+}
+
+bool EnablePrivilege(const wchar_t* name) {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token))
+        return false;
+    TOKEN_PRIVILEGES tp = {};
+    tp.PrivilegeCount = 1;
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    bool ok = LookupPrivilegeValueW(nullptr, name, &tp.Privileges[0].Luid) &&
+              AdjustTokenPrivileges(token, FALSE, &tp, 0, nullptr, nullptr) &&
+              GetLastError() == ERROR_SUCCESS;
+    CloseHandle(token);
+    return ok;
+}
+
+const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const wchar_t* kRunValue = L"PSMenu";
+
+std::wstring SelfPath() {
+    wchar_t buf[MAX_PATH];
+    DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    return (n > 0 && n < MAX_PATH) ? std::wstring(buf) : std::wstring();
+}
+
+std::wstring IniPath() { return DataDir() + L"\\ajustes.ini"; }
+
+}  // namespace
+
+// ---------------------------------------------------------------- multimedia
+void MediaPlayPause() { Chord({VK_MEDIA_PLAY_PAUSE}); }
+void MediaNext() { Chord({VK_MEDIA_NEXT_TRACK}); }
+void MediaPrevious() { Chord({VK_MEDIA_PREV_TRACK}); }
+
+// ---------------------------------------------------------------- capturas
+// NVIDIA: Alt+F1 captura, Alt+F10 guardar repetición, Alt+F9 grabar,
+//         Alt+Mayús+F10 encender/apagar la repetición.
+// Windows (Xbox Game Bar): Win+Alt+ImprPant captura, Win+Alt+G últimos
+//         segundos, Win+Alt+R grabar.
+void Screenshot(CaptureTool tool) {
+    if (tool == CaptureTool::Nvidia) Chord({VK_MENU, VK_F1});
+    else Chord({VK_LWIN, VK_MENU, VK_SNAPSHOT});
+}
+
+void SaveReplay(CaptureTool tool) {
+    if (tool == CaptureTool::Nvidia) Chord({VK_MENU, VK_F10});
+    else Chord({VK_LWIN, VK_MENU, 'G'});
+}
+
+void ToggleRecording(CaptureTool tool) {
+    if (tool == CaptureTool::Nvidia) Chord({VK_MENU, VK_F9});
+    else Chord({VK_LWIN, VK_MENU, 'R'});
+}
+
+void ToggleInstantReplay() { Chord({VK_MENU, VK_SHIFT, VK_F10}); }
+
+// ---------------------------------------------------------------- ventanas
+bool IsShellWindow(HWND h) {
+    if (!h) return true;
+    wchar_t cls[128] = L"";
+    GetClassNameW(h, cls, 128);
+    std::wstring c = cls;
+    if (c == L"Progman" || c == L"WorkerW" || c == L"Shell_TrayWnd" ||
+        c == L"Shell_SecondaryTrayWnd" || c == L"Windows.UI.Core.CoreWindow")
+        return true;
+    return false;
+}
+
+WindowInfo Describe(HWND h) {
+    WindowInfo w;
+    w.hwnd = h;
+    GetWindowThreadProcessId(h, &w.pid);
+    w.exePath = ProcessPath(w.pid);
+    wchar_t title[256] = L"";
+    GetWindowTextW(h, title, 256);
+    w.title = title;
+    std::wstring exe = Lower(FileName(w.exePath));
+    if (exe == L"applicationframehost.exe" || w.exePath.empty()) w.app = w.title;
+    else w.app = audio::FriendlyExeName(w.exePath);
+    if (exe == L"explorer.exe") w.app = L"Explorador de archivos";
+    return w;
+}
+
+std::vector<WindowInfo> ListWindows() {
+    std::vector<WindowInfo> out;
+    EnumWindows(EnumProc, reinterpret_cast<LPARAM>(&out));
+    return out;
+}
+
+bool SwitchTo(HWND h) {
+    if (!IsWindow(h)) return false;
+    if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
+
+    HWND fg = GetForegroundWindow();
+    DWORD fgThread = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+    DWORD me = GetCurrentThreadId();
+    bool attached = fgThread && fgThread != me && AttachThreadInput(me, fgThread, TRUE);
+    BringWindowToTop(h);
+    SetForegroundWindow(h);
+    if (attached) AttachThreadInput(me, fgThread, FALSE);
+
+    if (GetForegroundWindow() != h) {
+        // Truco habitual: con Alt pulsado Windows sí deja cambiar de ventana.
+        SendKey(VK_MENU, false);
+        SetForegroundWindow(h);
+        SendKey(VK_MENU, true);
+    }
+    return GetForegroundWindow() == h;
+}
+
+void CloseApp(HWND h) {
+    if (IsWindow(h)) PostMessageW(h, WM_CLOSE, 0, 0);
+}
+
+bool ForceClose(DWORD pid) {
+    if (pid == 0 || pid == GetCurrentProcessId()) return false;
+    HANDLE proc = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+    if (!proc) return false;
+    bool ok = TerminateProcess(proc, 1) != FALSE;
+    CloseHandle(proc);
+    return ok;
+}
+
+// ---------------------------------------------------------------- energía
+bool Sleep() {
+    typedef BOOLEAN(WINAPI * SetSuspendStateFn)(BOOLEAN, BOOLEAN, BOOLEAN);
+    HMODULE m = LoadLibraryW(L"powrprof.dll");
+    if (!m) return false;
+    auto fn = reinterpret_cast<SetSuspendStateFn>(
+        reinterpret_cast<void*>(GetProcAddress(m, "SetSuspendState")));
+    return fn && fn(FALSE, FALSE, FALSE);
+}
+
+bool Restart() {
+    EnablePrivilege(SE_SHUTDOWN_NAME);
+    DWORD rc = InitiateShutdownW(nullptr, nullptr, 0, SHUTDOWN_RESTART,
+                                 SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED);
+    return rc == ERROR_SUCCESS;
+}
+
+bool Shutdown() {
+    EnablePrivilege(SE_SHUTDOWN_NAME);
+    DWORD reason = SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_FLAG_PLANNED;
+    // Igual que "Apagar" del menú Inicio (con inicio rápido si está activado).
+    DWORD rc = InitiateShutdownW(nullptr, nullptr, 0, SHUTDOWN_POWEROFF | SHUTDOWN_HYBRID, reason);
+    if (rc != ERROR_SUCCESS) rc = InitiateShutdownW(nullptr, nullptr, 0, SHUTDOWN_POWEROFF, reason);
+    return rc == ERROR_SUCCESS;
+}
+
+// ---------------------------------------------------------------- arranque
+std::wstring DataDir() {
+    wchar_t* base = nullptr;
+    std::wstring dir;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &base)) && base) {
+        dir = std::wstring(base) + L"\\PSMenu";
+        CoTaskMemFree(base);
+    }
+    if (!dir.empty()) CreateDirectoryW(dir.c_str(), nullptr);
+    return dir;
+}
+
+bool AutostartEnabled() {
+    HKEY key;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_READ, &key) != ERROR_SUCCESS) return false;
+    bool exists = RegQueryValueExW(key, kRunValue, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
+    RegCloseKey(key);
+    return exists;
+}
+
+bool SetAutostart(bool on, std::wstring& error) {
+    HKEY key;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
+                        nullptr) != ERROR_SUCCESS) {
+        error = L"No se pudo abrir el registro de Windows";
+        return false;
+    }
+    bool ok = true;
+    if (on) {
+        std::wstring self = SelfPath();
+        std::wstring dir = DataDir();
+        std::wstring target = dir + L"\\PSMenu.exe";
+        if (self.empty() || dir.empty()) {
+            error = L"No se encontró la carpeta del programa";
+            ok = false;
+        } else if (Lower(self) != Lower(target) && !CopyFileW(self.c_str(), target.c_str(), FALSE)) {
+            error = L"No se pudo copiar el programa (¿ya está abierto desde allí?)";
+            ok = false;
+        }
+        if (ok) {
+            std::wstring cmd = L"\"" + target + L"\" --inicio";
+            ok = RegSetValueExW(key, kRunValue, 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()),
+                                static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t))) ==
+                 ERROR_SUCCESS;
+            if (!ok) error = L"No se pudo guardar en el registro";
+        }
+    } else {
+        LONG rc = RegDeleteValueW(key, kRunValue);
+        ok = (rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND);
+        if (!ok) error = L"No se pudo quitar del registro";
+    }
+    RegCloseKey(key);
+    return ok;
+}
+
+// ---------------------------------------------------------------- ajustes
+int GetSetting(const wchar_t* key, int def) {
+    return static_cast<int>(GetPrivateProfileIntW(L"PSMenu", key, def, IniPath().c_str()));
+}
+
+void SetSetting(const wchar_t* key, int value) {
+    std::wstring v = std::to_wstring(value);
+    WritePrivateProfileStringW(L"PSMenu", key, v.c_str(), IniPath().c_str());
+}
+
+}  // namespace sys

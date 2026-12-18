@@ -1,0 +1,27 @@
+#include <windows.h>
+
+1 ICON "app.ico"
+1 RT_MANIFEST "psmenu.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 0,6,0,0
+PRODUCTVERSION 0,6,0,0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "0C0A04B0"
+    BEGIN
+      VALUE "FileDescription", "PS Menu - menu rapido con el mando"
+      VALUE "ProductName", "PS Menu"
+      VALUE "FileVersion", "0.6.0"
+      VALUE "ProductVersion", "0.6.0"
+      VALUE "OriginalFilename", "PSMenu.exe"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0C0A, 1200
+  END
+END

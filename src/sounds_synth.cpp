@@ -6,6 +6,40 @@
 #include "sounds.h"
 
 namespace snd {
+int Resolve(Sound event, unsigned have) {
+    if (event < 0 || event >= kCount) return kSilent;
+    if (!(have & ((1u << kCount) - 1))) return kSynth;
+    if (have & (1u << event)) return event;
+    Sound other = event;
+    switch (event) {
+        case Toggle: other = Move; break;
+        case Select: other = SideMove; break;
+        case Open:
+        case Close:
+        case Back:
+        case Fly: other = Section; break;
+        case Bump: other = Error; break;
+        default: break;  // mover, mover_lado, seccion, error y mensaje no tienen sustituto
+    }
+    return (have & (1u << other)) ? static_cast<int>(other) : kSilent;
+}
+
+std::vector<short> Restart(const std::vector<short>& old, size_t from, const std::vector<short>& fresh) {
+    std::vector<short> out = fresh;
+    const size_t frames = old.size() / 2;
+    if (from >= frames) return out;
+    const size_t tail = std::min(kFadeFrames, frames - from);
+    if (out.size() < tail * 2) out.resize(tail * 2, 0);
+    for (size_t i = 0; i < tail; ++i) {
+        const float g = 1.0f - static_cast<float>(i + 1) / tail;
+        for (int c = 0; c < 2; ++c) {
+            const int v = out[i * 2 + c] + static_cast<int>(old[(from + i) * 2 + c] * g);
+            out[i * 2 + c] = static_cast<short>(std::max(-32767, std::min(32767, v)));
+        }
+    }
+    return out;
+}
+
 namespace synth {
 
 static const int kRate = 48000;
@@ -113,6 +147,23 @@ std::vector<short> Make(Sound s) {
         case Fly:  // "fiu" suave: se abre el desplegable
             Tone(b, 700, 1150, 0.06, 0.0, 0.10, 0.12, 0.012, 0.035, 0.12);
             Noise(b, 0.0, 0.09, 0.035, 0.02, 0.03, 0.25);
+            break;
+        case SideMove:  // "tic" más agudo y breve: moverse a los lados
+            Tone(b, 1560, 1480, 0.02, 0.0, 0.06, 0.24, 0.0012, 0.013, 0.15);
+            Noise(b, 0.0, 0.005, 0.04, 0.0004, 0.0012, 0.7);
+            break;
+        case Section:  // dos toques que suben: cambias de zona o de pestaña
+            Tone(b, 784.0, 830.0, 0.02, 0.0, 0.09, 0.22, 0.002, 0.025, 0.20);
+            Tone(b, 1175.0, 1175.0, 0, 0.04, 0.14, 0.20, 0.002, 0.035, 0.20);
+            break;
+        case Error:  // dos notas graves iguales: algo no ha salido bien
+            Tone(b, 330, 311, 0.05, 0.0, 0.10, 0.28, 0.004, 0.045, 0.35);
+            Tone(b, 277, 262, 0.05, 0.11, 0.17, 0.28, 0.004, 0.060, 0.35);
+            break;
+        case Message:  // campanita de tres notas
+            Tone(b, 1046.5, 1046.5, 0, 0.0, 0.30, 0.18, 0.003, 0.08, 0.20);
+            Tone(b, 1318.5, 1318.5, 0, 0.08, 0.34, 0.17, 0.003, 0.09, 0.20);
+            Tone(b, 1568.0, 1568.0, 0, 0.16, 0.46, 0.17, 0.003, 0.14, 0.25);
             break;
         case Bump:  // golpe grave: no hay más opciones por ahí
         default:

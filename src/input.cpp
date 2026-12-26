@@ -92,6 +92,8 @@ uint32_t ToMask(const ds::PadState& s) {
     if (s.left) m |= Left;
     if (s.right) m |= Right;
     if (s.touchpad) m |= Touchpad;
+    if (s.l1) m |= L1;
+    if (s.r1) m |= R1;
     return m;
 }
 
@@ -272,6 +274,8 @@ uint32_t PollXInput() {
             if (b & 0x0002) mask |= Down;
             if (b & 0x0004) mask |= Left;
             if (b & 0x0008) mask |= Right;
+            if (b & 0x0100) mask |= L1;
+            if (b & 0x0200) mask |= R1;
         } else {
             if (g_xConnected[i]) Log(L"Mando Xbox virtual desconectado de ranura " + Num(i + 1));
             g_xConnected[i] = false;
@@ -351,6 +355,14 @@ void Refresh() {
             Num(static_cast<unsigned long>(outputLen)) + L" bytes");
     }
     g_instanceIds = ids;
+}
+
+void Reopen() {
+    for (auto& kv : g_readers) StopReader(kv.second.get());
+    g_readers.clear();
+    g_failed.clear();
+    for (int i = 0; i < 4; ++i) g_xNextCheck[i] = 0;
+    Refresh();
 }
 
 uint32_t Poll() {

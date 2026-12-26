@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Imitacion de YouTube Music (pruebas)</title></head>
+<body>
+<ytmusic-app></ytmusic-app>
+<div id="movie_player"></div>
+<ytmusic-player-bar></ytmusic-player-bar>
+<button class="next-button ytmusic-player-bar">n</button>
+<button class="previous-button ytmusic-player-bar">p</button>
+<div id="like-button-renderer" like-status="INDIFFERENT"><div id="button-shape-like"><button>like</button></div></div>
+<div id="queue"></div>
+<script>
+const runs = (t) => ({ runs: [{ text: t }] });
+const thumbs = () => ({ thumbnails: [{ url: 'https://lh3.googleusercontent.com/a=w60-h60-l90', width: 60, height: 60 }] });
+const two = (title, sub, ep) => ({ musicTwoRowItemRenderer: { title: runs(title), subtitle: runs(sub),
+  thumbnailRenderer: { musicThumbnailRenderer: { thumbnail: thumbs() } }, navigationEndpoint: ep } });
+const row = (title, artist, id) => ({ musicResponsiveListItemRenderer: {
+  flexColumns: [title, artist].map((t) => ({ musicResponsiveListItemFlexColumnRenderer: { text: runs(t) } })),
+  thumbnail: { musicThumbnailRenderer: { thumbnail: thumbs() } }, playlistItemData: { videoId: id } } });
+const carousel = (title, contents) => ({ musicCarouselShelfRenderer: {
+  header: { musicCarouselShelfBasicHeaderRenderer: { title: runs(title) } }, contents } });
+const browsePage = (list, continuation) => ({ contents: { singleColumnBrowseResultsRenderer: { tabs: [{ tabRenderer: { content: {
+  sectionListRenderer: { contents: list, continuations: continuation ? [{ nextContinuationData: { continuation } }] : undefined } } } }] } } });
+const songs = [['Canción uno', 'Artista A', 'vid1'], ['Canción dos ñ € 日本', 'Artista B', 'vid2'], ['Comillas "raras" \\ y ñ', 'Artista C', 'vid3']];
+window.log = [];
+window.ytcfg = { get: (k) => (k === 'LOGGED_IN' ? true : undefined) };
+document.querySelector('ytmusic-app').networkManager = { fetch: async (url, body) => {
+  window.log.push('fetch ' + url + ' ' + (body.browseId || body.continuation));
+  if (body.continuation === 'c2') return { continuationContents: { sectionListContinuation: { contents: [
+    carousel('Más para ti', [two('Álbum X', 'Álbum · Z', { browseEndpoint: { browseId: 'MPREb_1' } })])] } } };
+  if (body.browseId === 'FEmusic_home') return browsePage([
+    carousel('Selección rápida', songs.map((s) => row(...s))),
+    carousel('Tus mixes', [two('Supermix', 'Mix', { watchPlaylistEndpoint: { playlistId: 'RDTMAK' } }),
+                           two('Mi lista', 'Playlist', { browseEndpoint: { browseId: 'VLPL123' } })]),
+  ], 'c2');
+  if (body.browseId === 'FEmusic_liked_playlists') return browsePage([{ gridRenderer: { items: [
+    { musicTwoRowItemRenderer: { title: runs('Nueva playlist'), navigationEndpoint: {} } },
+    two('Mi lista', '12 canciones', { browseEndpoint: { browseId: 'VLPL123' } })] } }]);
+  if (body.browseId === 'FEmusic_charts') return browsePage([carousel('Top artistas', [two('Alguien', '1 M', { browseEndpoint: { browseId: 'UC1' } })])]);
+  return browsePage([{ musicPlaylistShelfRenderer: { contents: songs.map((s) => row(...s)) } }]);
+} };
+let current = songs[0], playing = false, volume = 70;
+const player = document.querySelector('#movie_player');
+Object.assign(player, {
+  getPlayerResponse: () => ({ videoDetails: { title: current[0], author: current[1] + ' - Topic', videoId: current[2], thumbnail: thumbs() } }),
+  getVideoData: () => ({ video_id: current[2] }),
+  getPlayerState: () => (playing ? 1 : 2), playVideo: () => { playing = true; }, pauseVideo: () => { playing = false; },
+  getCurrentTime: () => 61.7, getDuration: () => 200, getVolume: () => volume, setVolume: (v) => { volume = v; },
+  isMuted: () => false, unMute: () => {},
+});
+document.querySelector('ytmusic-app').addEventListener('yt-navigate', (e) => {
+  const w = e.detail.endpoint.watchEndpoint;
+  current = w ? songs.find((s) => s[2] === w.videoId) || current : songs[2];
+  playing = true;
+});
+const bar = document.querySelector('ytmusic-player-bar');
+let repeatMode = 'NONE';
+bar.getState = () => ({ queue: { repeatMode } });
+bar.onRepeatButtonClick = () => { repeatMode = repeatMode === 'NONE' ? 'ALL' : repeatMode === 'ALL' ? 'ONE' : 'NONE'; };
+bar.queue = { shuffle: () => window.log.push('shuffle') };
+bar.updateVolume = (v) => { volume = v; };
+document.querySelector('.next-button').onclick = () => { current = songs[(songs.indexOf(current) + 1) % 3]; };
+document.querySelector('.previous-button').onclick = () => { current = songs[(songs.indexOf(current) + 2) % 3]; };
+const like = document.querySelector('#like-button-renderer');
+like.querySelector('button').onclick = () => like.setAttribute('like-status', like.getAttribute('like-status') === 'LIKE' ? 'INDIFFERENT' : 'LIKE');
+const queue = document.querySelector('#queue');
+queue.queue = { getItems: () => songs.map((s) => ({ playlistPanelVideoRenderer: { title: runs(s[0]), shortBylineText: runs(s[1]),
+  videoId: s[2], selected: s === current, thumbnail: thumbs() } })) };
+queue.dispatch = (a) => { if (a.type === 'SET_INDEX') current = songs[a.payload]; };
+</script>
+</body></html>

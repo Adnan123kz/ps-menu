@@ -20,6 +20,8 @@ enum Button : uint32_t {
     Left = 1u << 7,
     Right = 1u << 8,
     Touchpad = 1u << 9,
+    L1 = 1u << 10,
+    R1 = 1u << 11,
 };
 
 // Para el registro de diagnóstico (puede llamarse desde otros hilos).
@@ -29,7 +31,9 @@ void SetLogger(void (*log)(const std::wstring&));
 void SetPadListener(void (*listener)(const ds::PadState&));
 
 void Init();      // una vez al empezar
-void Refresh();   // buscar mandos nuevos / quitar los desconectados (cada ~1,5 s)
+void Refresh();
+// Cierra y vuelve a abrir los mandos (al despertar el PC).
+void Reopen();   // buscar mandos nuevos / quitar los desconectados (cada ~1,5 s)
 uint32_t Poll();  // botones pulsados ahora mismo (todos los mandos juntos)
 bool AnyConnected();
 // Batería del DualSense (false si no se sabe: modo Bluetooth simple o sin mando).

@@ -49,7 +49,11 @@ bool SetAutostart(bool on, std::wstring& error);
 
 // --- Ajustes guardados (%LOCALAPPDATA%\PSMenu\ajustes.ini)
 std::wstring DataDir();
+// Pone al día los sonidos de la copia que arranca con Windows.
+void SyncSounds();
 int GetSetting(const wchar_t* key, int def);
+std::wstring GetText(const wchar_t* key);  // texto puesto a mano en ajustes.ini
 void SetSetting(const wchar_t* key, int value);
+void SetText(const wchar_t* key, const std::wstring& value);
 
 }  // namespace sys

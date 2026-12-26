@@ -672,6 +672,16 @@ void DisableLocked() {
     if (was) Log(L"Bloqueo desactivado: el mando real vuelve a verse en los juegos");
 }
 
+void EmergencyRestore() {
+    if (g_hidhide == INVALID_HANDLE_VALUE) return;
+    if (g_sessionMode) {
+        DWORD needed = 0;
+        DeviceIoControl(g_hidhide, IOCTL_CLR_SESSION_BLACKLIST, nullptr, 0, nullptr, 0, &needed, nullptr);
+    } else {
+        RemovePersistent(g_hidhide, g_persistentAdded);
+    }
+}
+
 void Disable() {
     std::lock_guard<std::mutex> lock(g_mutex);
     DisableLocked();

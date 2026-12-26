@@ -33,7 +33,9 @@ std::vector<short> g_pcm[kCount];     // los de PS Menu (estéreo 48 kHz)
 std::vector<short> g_custom[kCount];  // los del usuario (vacío = no hay)
 std::wstring g_customPath[kCount];
 ULONGLONG g_customTime[kCount] = {};
-const wchar_t* kNames[kCount] = {L"mover", L"elegir", L"atras", L"abrir", L"cerrar", L"interruptor", L"tope", L"desplegar"};
+unsigned g_have = 0;  // qué archivos tuyos existen (aunque alguno no se pueda leer)
+PressGate g_gate;
+const wchar_t* kNames[kCount] = {L"mover", L"elegir", L"atras", L"abrir", L"cerrar", L"interruptor", L"tope", L"desplegar", L"mover_lado", L"seccion", L"error", L"mensaje"};
 const wchar_t* kExts[] = {L".wav", L".mp3", L".m4a", L".wma", L".flac", L".aac"};
 
 typedef HRESULT(WINAPI* XAudio2CreateFn)(IXAudio2**, UINT32, XAUDIO2_PROCESSOR);
@@ -43,9 +45,14 @@ bool g_loadTried = false;
 
 IXAudio2* g_xa = nullptr;
 IXAudio2MasteringVoice* g_master = nullptr;
-const int kVoices = 6;
-IXAudio2SourceVoice* g_voices[kVoices] = {};
-int g_next = 0;
+// Una voz por sonido: repetirlo corta el anterior (con 5 ms de bajada), nunca se amontona.
+struct Voice {
+    IXAudio2SourceVoice* v = nullptr;
+    std::vector<short> buffer[2];  // se alternan: XAudio2 aún puede estar leyendo el anterior
+    int current = 0;
+    UINT64 base = 0;  // muestras ya tocadas antes del buffer actual
+};
+Voice g_voices[kCount];
 float g_volume = 0.6f;
 bool g_running = false;
 std::wstring g_deviceId;
@@ -81,8 +88,8 @@ std::wstring DefaultOutputId() {
 
 void DestroyEngine() {
     for (auto& v : g_voices) {
-        if (v) v->DestroyVoice();
-        v = nullptr;
+        if (v.v) v.v->DestroyVoice();
+        v.v = nullptr;
     }
     if (g_master) g_master->DestroyVoice();
     g_master = nullptr;
@@ -132,9 +139,9 @@ bool CreateEngine() {
     fmt.nBlockAlign = 4;
     fmt.nAvgBytesPerSec = fmt.nSamplesPerSec * 4;
     for (auto& v : g_voices) {
-        if (FAILED(g_xa->CreateSourceVoice(&v, &fmt, 0, XAUDIO2_DEFAULT_FREQ_RATIO, nullptr, nullptr,
+        if (FAILED(g_xa->CreateSourceVoice(&v.v, &fmt, 0, XAUDIO2_DEFAULT_FREQ_RATIO, nullptr, nullptr,
                                            nullptr)))
-            v = nullptr;
+            v.v = nullptr;
     }
     g_deviceId = DefaultOutputId();
     InterlockedExchange(&g_broken, 0);
@@ -157,23 +164,29 @@ void Init() {
 
 const wchar_t* FileName(Sound s) { return s >= 0 && s < kCount ? kNames[s] : L""; }
 
-std::wstring ReloadCustom(const std::wstring& folder) {
+std::wstring ReloadCustom(const std::wstring& folder, const std::wstring& second) {
     std::wstring report;
     bool stopped = false;
     for (int i = 0; i < kCount; ++i) {
         std::wstring found;
         ULONGLONG stamp = 0;
-        for (const wchar_t* ext : kExts) {
-            std::wstring path = folder + L"\\" + kNames[i] + ext;
-            WIN32_FILE_ATTRIBUTE_DATA fa;
-            if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa) &&
-                !(fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-                found = path;
-                stamp = (static_cast<ULONGLONG>(fa.ftLastWriteTime.dwHighDateTime) << 32) |
-                        fa.ftLastWriteTime.dwLowDateTime;
-                break;
+        for (const std::wstring* dir : {&folder, &second}) {  // la primera manda
+            if (dir->empty()) continue;
+            for (const wchar_t* ext : kExts) {
+                std::wstring path = *dir + L"\\" + kNames[i] + ext;
+                WIN32_FILE_ATTRIBUTE_DATA fa;
+                if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa) &&
+                    !(fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                    found = path;
+                    stamp = (static_cast<ULONGLONG>(fa.ftLastWriteTime.dwHighDateTime) << 32) |
+                            fa.ftLastWriteTime.dwLowDateTime;
+                    break;
+                }
             }
+            if (!found.empty()) break;
         }
+        if (found.empty()) g_have &= ~(1u << i);
+        else g_have |= 1u << i;
         if (found == g_customPath[i] && stamp == g_customTime[i]) continue;  // sin cambios
         // Antes de cambiar un sonido hay que parar el audio (podría estar sonando).
         if (!stopped) {
@@ -184,7 +197,7 @@ std::wstring ReloadCustom(const std::wstring& folder) {
         g_customTime[i] = stamp;
         g_custom[i].clear();
         if (found.empty()) {
-            report += std::wstring(L" ") + kNames[i] + L": el de PS Menu;";
+            report += std::wstring(L" ") + kNames[i] + L": sin archivo tuyo;";
             continue;
         }
         std::wstring why;
@@ -194,6 +207,18 @@ std::wstring ReloadCustom(const std::wstring& folder) {
         } else {
             g_custom[i].clear();
             report += std::wstring(L" ") + kNames[i] + L": NO se pudo leer (" + why + L");";
+        }
+    }
+    if (!report.empty()) {
+        if (!g_have) {
+            report += L" No hay sonidos tuyos: suenan los de PS Menu.";
+        } else {
+            report += L" Sustitutos (ninguno de PS Menu):";
+            for (int i = 0; i < kCount; ++i) {
+                const int r = Resolve(static_cast<Sound>(i), g_have);
+                if (r == i) continue;
+                report += std::wstring(L" ") + kNames[i] + (r < 0 ? L" en silencio;" : L" usa " + std::wstring(kNames[r]) + L";");
+            }
         }
     }
     return report;
@@ -227,10 +252,10 @@ void Wake() {
 
 void Sleep() {
     if (!g_xa || !g_running) return;
-    for (auto v : g_voices)
-        if (v) {
-            v->Stop(0);
-            v->FlushSourceBuffers();
+    for (auto& v : g_voices)
+        if (v.v) {
+            v.v->Stop(0);
+            v.v->FlushSourceBuffers();
         }
     g_xa->StopEngine();
     g_running = false;
@@ -238,27 +263,68 @@ void Sleep() {
 
 void DeviceChanged() { InterlockedExchange(&g_broken, 1); }
 
+namespace {
+
+// Las muestras para un aviso y la voz (la del sonido que de verdad se toca).
+const std::vector<short>* Data(Sound s, int& voice) {
+    const int r = Resolve(s, g_have);
+    if (r == kSilent) return nullptr;
+    voice = r == kSynth ? static_cast<int>(s) : r;
+    const std::vector<short>& d = r == kSynth ? g_pcm[s] : g_custom[r];
+    return d.empty() ? nullptr : &d;
+}
+
+// Pone "fresh" en la voz, bajando en 5 ms lo que tuviera a medias.
+void Start(Voice& voice, const std::vector<short>& fresh) {
+    if (!voice.v) return;
+    voice.v->Stop(0);
+    XAUDIO2_VOICE_STATE st = {};
+    voice.v->GetState(&st);
+    std::vector<short> next = fresh;
+    if (st.BuffersQueued > 0 && st.SamplesPlayed >= voice.base)
+        next = Restart(voice.buffer[voice.current], static_cast<size_t>(st.SamplesPlayed - voice.base), fresh);
+    voice.v->FlushSourceBuffers();
+    if (next.empty()) return;
+    voice.current ^= 1;
+    std::vector<short>& data = voice.buffer[voice.current];
+    data = std::move(next);
+    XAUDIO2_BUFFER b = {};
+    b.Flags = XAUDIO2_END_OF_STREAM;
+    b.AudioBytes = static_cast<UINT32>(data.size() * sizeof(short));
+    b.pAudioData = reinterpret_cast<const BYTE*>(data.data());
+    voice.v->GetState(&st);
+    voice.base = st.SamplesPlayed;
+    if (FAILED(voice.v->SubmitSourceBuffer(&b, nullptr))) return;
+    voice.v->SetVolume(g_volume, XAUDIO2_COMMIT_NOW);
+    voice.v->Start(0, XAUDIO2_COMMIT_NOW);
+}
+
+}  // namespace
+
+int DurationMs(Sound s) {
+    int voice = 0;
+    const std::vector<short>* d = s >= 0 && s < kCount ? Data(s, voice) : nullptr;
+    return d ? static_cast<int>(d->size() / 2 * 1000 / SampleRate()) : 0;
+}
+
+void BeginPress() { g_gate.Begin(); }
+void EndPress() { g_gate.End(); }
+
 void Play(Sound s) {
     if (g_volume <= 0 || s < 0 || s >= kCount) return;
-    const std::vector<short>& data = g_custom[s].empty() ? g_pcm[s] : g_custom[s];
-    if (data.empty()) return;
+    int voice = 0;
+    const std::vector<short>* data = Data(s, voice);
+    if (!data || !g_gate.Allow(s)) return;
     Wake();
     if (!g_xa || !g_running) return;
-    for (int tries = 0; tries < kVoices; ++tries) {
-        IXAudio2SourceVoice* v = g_voices[g_next];
-        g_next = (g_next + 1) % kVoices;
-        if (!v) continue;
-        v->Stop(0);
-        v->FlushSourceBuffers();
-        XAUDIO2_BUFFER b = {};
-        b.Flags = XAUDIO2_END_OF_STREAM;
-        b.AudioBytes = static_cast<UINT32>(data.size() * sizeof(short));
-        b.pAudioData = reinterpret_cast<const BYTE*>(data.data());
-        if (FAILED(v->SubmitSourceBuffer(&b, nullptr))) continue;
-        v->SetVolume(g_volume, XAUDIO2_COMMIT_NOW);
-        v->Start(0, XAUDIO2_COMMIT_NOW);
-        return;
-    }
+    if (s == Error)  // un error sustituye a lo que sonara al pulsar
+        for (int i = 0; i < kCount; ++i) {
+            XAUDIO2_VOICE_STATE st = {};
+            if (i == voice || i == Message || !g_voices[i].v) continue;
+            g_voices[i].v->GetState(&st);
+            if (st.BuffersQueued > 0) Start(g_voices[i], std::vector<short>());
+        }
+    Start(g_voices[voice], *data);
 }
 
 void Shutdown() {

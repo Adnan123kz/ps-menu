@@ -1,4 +1,4 @@
-// PS Menu - Fase 6: menú rápido estilo PS4 con desplegable, animaciones y sonidos propios.
+// PS Menu - menú rápido estilo PS4 con desplegable, animaciones y sonidos propios.
 // Mantén PS para abrirlo. Cruceta para moverte (el desplegable de la derecha se abre solo),
 // ✕ o ▶ para entrar en él, ○ para volver, ◀▶ para ajustar, □ para la acción secundaria.
 
@@ -13,6 +13,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shlwapi.h>
 #include <objbase.h>
 #include <objidl.h>
 #include <security.h>
@@ -24,28 +25,40 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <cwchar>
+#include <condition_variable>
+#include <deque>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "anim.h"
 #include "audio.h"
 #include "blocker.h"
 #include "custom.h"
+#include "discord.h"
+#include "discord_win.h"
 #include "input.h"
+#include "music_core.h"
 #include "sounds.h"
+#include "ytm.h"
+#include "ytm_view.h"
+#include "ytm_win.h"
 #include "system.h"
 
 namespace G = Gdiplus;
 
-static const wchar_t* kVersionText = L"Fase 6";
+static const wchar_t* kVersionText = L"0.9.0";
 #ifndef PSMENU_VISTAS
 #define PSMENU_VISTAS 0  // 1 = guarda imágenes del panel (solo para revisar el diseño)
 #endif
-static const bool kSaveViews = PSMENU_VISTAS != 0;
 
 // ===========================================================================
 // Ajustes
@@ -64,13 +77,6 @@ static int g_soundIdx = 2;  // volumen de los sonidos del menú
 static const float kSoundVol[4] = {0.0f, 0.35f, 0.65f, 1.0f};
 static const wchar_t* kSoundName[4] = {L"Sin sonido", L"Bajos", L"Medios", L"Altos"};
 
-static const ULONGLONG kOpenMs = 300, kCloseMs = 190;  // el panel entra / sale deslizándose
-static const ULONGLONG kRowDelay = 32, kRowMs = 230;    // las opciones aparecen una detrás de otra
-static const ULONGLONG kFlyMs = 180;                    // el desplegable se abre
-static const ULONGLONG kSelMs = 120;                   // el marco se desliza a la nueva opción
-static const ULONGLONG kTransMs = 190;                 // entrar / salir de una pantalla
-static const ULONGLONG kPopMs = 150;                   // "rebote" al pulsar ✕
-static const ULONGLONG kPulseMs = 1800;                // el marco "respira"
 static const ULONGLONG kRepeatDelay = 380;             // cruceta mantenida: espera antes de repetir
 static const ULONGLONG kRepeatEvery = 90;              // y luego cada...
 
@@ -79,27 +85,48 @@ enum : UINT_PTR { TimerTick = 1, TimerRefresh = 2 };
 enum : UINT { CmdToggle = 1, CmdQuit = 2 };
 
 // ===========================================================================
-// Registro de diagnóstico (PSMenu-registro.txt al lado del programa)
+// Registro de diagnóstico, en la carpeta de datos (con un archivo anterior como
+// mucho). Sin datos personales: ni nombres, ni ventanas, ni canciones, ni cuentas.
 // ===========================================================================
 static std::mutex g_logMutex;
-static std::wstring g_logPath;
+static std::wstring g_logPath, g_logOldPath;
 static std::wstring g_exeDir;
+constexpr LONGLONG kLogMax = 512 * 1024;
+
+static HANDLE OpenLog() {
+    HANDLE f = CreateFileW(g_logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    LARGE_INTEGER size;
+    if (f != INVALID_HANDLE_VALUE && GetFileSizeEx(f, &size) && !size.QuadPart) {
+        const unsigned char bom[] = {0xEF, 0xBB, 0xBF};
+        DWORD w = 0;
+        WriteFile(f, bom, sizeof(bom), &w, nullptr);
+    }
+    return f;
+}
 
 static void LogLine(const std::wstring& text) {
     if (g_logPath.empty()) return;
     SYSTEMTIME t;
     GetLocalTime(&t);
     wchar_t stamp[32];
-    swprintf(stamp, 32, L"%02d:%02d:%02d.%03d  ", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+    swprintf(stamp, 32, L"%02d-%02d %02d:%02d:%02d.%03d  ", t.wDay, t.wMonth, t.wHour, t.wMinute, t.wSecond,
+             t.wMilliseconds);
     std::wstring line = stamp + text + L"\r\n";
     int bytes = WideCharToMultiByte(CP_UTF8, 0, line.c_str(), -1, nullptr, 0, nullptr, nullptr);
     if (bytes <= 1) return;
     std::string utf8(static_cast<size_t>(bytes - 1), '\0');
     WideCharToMultiByte(CP_UTF8, 0, line.c_str(), -1, &utf8[0], bytes, nullptr, nullptr);
     std::lock_guard<std::mutex> lock(g_logMutex);
-    HANDLE f = CreateFileW(g_logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE f = OpenLog();
     if (f == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER size;
+    if (GetFileSizeEx(f, &size) && size.QuadPart + static_cast<LONGLONG>(utf8.size()) > kLogMax) {
+        CloseHandle(f);
+        MoveFileExW(g_logPath.c_str(), g_logOldPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+        f = OpenLog();
+        if (f == INVALID_HANDLE_VALUE) return;
+    }
     DWORD written = 0;
     WriteFile(f, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
     CloseHandle(f);
@@ -122,15 +149,10 @@ static void StartLog() {
     size_t slash = dir.find_last_of(L"\\/");
     if (slash == std::wstring::npos) return;
     g_exeDir = dir.substr(0, slash);
-    g_logPath = g_exeDir + L"\\PSMenu-registro.txt";
-    HANDLE f = CreateFileW(g_logPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
-                           FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f != INVALID_HANDLE_VALUE) {
-        const unsigned char bom[] = {0xEF, 0xBB, 0xBF};
-        DWORD w = 0;
-        WriteFile(f, bom, sizeof(bom), &w, nullptr);
-        CloseHandle(f);
-    }
+    const std::wstring data = sys::DataDir();
+    CreateDirectoryW(data.c_str(), nullptr);
+    g_logPath = data + L"\\PSMenu-registro.txt";
+    g_logOldPath = data + L"\\PSMenu-registro-anterior.txt";
 }
 
 // ===========================================================================
@@ -165,6 +187,22 @@ struct Entry {
     std::function<void(int)> adjust;  // ◀▶
     std::function<void()> square;     // □
     std::function<std::vector<Entry>()> flyout;  // menú principal: lo que sale en el desplegable
+    bool cover = false;   // dibuja una portada en vez del glifo
+    std::string image;    // dirección de la portada
+    bool header = false;  // título de una sección
+    bool sep = false;     // raya separadora debajo (entre grupos)
+    bool dim = false;     // apagada (no se puede usar ahora, pero no cambia de sitio)
+    bool tile = false;    // casilla cuadrada azul (Música)
+    bool twoLines = false;  // el detalle siempre debajo, no a la derecha
+    bool lit = false;       // resaltada (quien está hablando)
+    int badges = 0;         // 1 = micrófono apagado, 2 = sin sonido
+    std::wstring valueText;  // deslizador: texto en vez del porcentaje
+    bool oneLine = false;    // el nombre nunca se parte: si no cabe, acaba en "…"
+    std::wstring initial;    // casilla con esta letra mientras no haya foto
+    int dot = -1;            // puntito de estado: 0 verde, 1 amarillo, 2 rojo, 3 gris
+    std::string key;         // para seguir en la misma fila aunque cambie el orden
+    std::wstring appIcon;    // programa cuyo icono se dibuja (si ya está)
+    std::wstring shortLabel;  // si el nombre no cabe: esto arriba y el resto debajo
 };
 
 struct Screen {
@@ -175,6 +213,8 @@ struct Screen {
     float scroll = 0;
     bool live = false;  // se vuelve a construir cada segundo (volúmenes, apps...)
     bool main = false;  // menú principal: lista a la izquierda + desplegable a la derecha
+    bool player = false;  // mini YouTube Music (se dibuja y se maneja aparte)
+    bool priv = false;  // pantalla de Discord: sin imágenes de prueba ni nombres en el registro
     int focus = 0;      // menú principal: 0 = lista de la izquierda, 1 = desplegable
     std::vector<Entry> fly;
     int fsel = 0;
@@ -182,6 +222,8 @@ struct Screen {
 };
 
 static std::vector<Screen> g_stack;
+static std::wstring g_flyKey;  // de qué opción es el desplegable que se ve
+static void Rebuild();
 
 // ===========================================================================
 // Estado general
@@ -196,8 +238,12 @@ static NOTIFYICONDATAW g_nid = {};
 static ULONG_PTR g_gdiplusToken = 0;
 
 static Anim g_anim = Anim::Hidden;
-static ULONGLONG g_animStart = 0;
+static anim::Value g_panel;       // 0 = fuera de la pantalla, 1 = dentro
+static anim::Clock g_clock;       // reloj de las animaciones
+static bool g_reduced = false;    // Windows tiene las animaciones apagadas: solo fundidos
 static ULONGLONG g_hiddenAt = 0;
+static ULONGLONG g_soundOffAt = 0;  // apagar el audio tras un sonido con el menú cerrado
+static bool g_pushPrivate = false;
 static uint32_t g_prevMask = 0;
 static ULONGLONG g_psDownAt = 0;
 static bool g_psHandled = false;
@@ -225,41 +271,50 @@ static uint32_t* g_bits = nullptr;
 static int g_w = 0, g_h = 0;
 static RECT g_monitor = {};
 static HMONITOR g_mon = nullptr;
-static std::vector<uint32_t> g_cache;  // el panel sin el marco de selección
-static std::vector<uint32_t> g_prev;   // la pantalla anterior (para la transición)
+static std::vector<uint32_t> g_chrome;  // lo que no se mueve: fondo, título, pie, botones
+static std::vector<uint32_t> g_flat;    // el panel entero sin el marco de selección
+static std::vector<uint32_t> g_prev;    // la pantalla anterior (para la transición)
 
 // Medidas: todo se diseña en "unidades" (1 unidad = 1 píxel de una pantalla 1080p a
 // tamaño PS4) y se multiplica por g_k.
 static float g_k = 1.0f;
 static float g_Hu = 1080.0f;  // alto de la pantalla en unidades
 static float U(float v) { return v * g_k; }
-static const float kPanelU = 1046.0f;  // ancho del panel (como en la PS4: media pantalla)
+static const float kPanelU = 993.0f;  // ancho del panel (medido en la foto de la PS4)
 static const float kShadowU = 34.0f;   // sombra a la derecha
-static const float kListTopU = 122.0f;
-static float FooterLineU() { return g_Hu - 93.0f; }
-static float ListBottomU() { return g_Hu - 213.0f; }
+static const float kHeaderLineU = 135.0f;  // raya bajo el título
+static const float kListTopU = 149.0f;     // primera fila: centro en 191
+static float FooterLineU() { return g_Hu - 109.0f; }
+static float ListBottomU() { return g_Hu - 149.0f; }
 
-// Animaciones
-static bool g_dirty = true;       // hay que volver a dibujar el panel
+// Animaciones: cada valor persigue su destino (ver anim.h); nada se reinicia.
+static bool g_dirty = true;       // hay que volver a dibujar las capas
+static bool g_compose = true;     // hay que volver a juntar las capas
 static bool g_snapSel = true;     // el marco salta (sin deslizarse) la próxima vez
-static bool g_transPending = false, g_trans = false;
-static int g_transDir = 1;
-static ULONGLONG g_transAt = 0;
-static G::RectF g_selFrom, g_selTo;
-static ULONGLONG g_selAt = 0;
-static bool g_selHave = false;
+static bool g_snapScene = true;   // lo mismo para todo lo demás (al abrir)
+static anim::Value g_selX, g_selY, g_selW, g_selH, g_selA;  // marco blanco (píxeles)
+static anim::Value g_pop;         // rebote al pulsar ✕
+static anim::Value g_scrollL, g_scrollR;  // desplazamiento de las dos columnas (unidades)
+static anim::Value g_colFade;     // columna derecha: aparece
+static anim::Value g_held;        // marca de la opción cuya columna usas
+static anim::Value g_trans;       // cambio de pantalla (0 -> 1)
+static bool g_transOn = false;
+static int g_transDir = 1;        // -1, 0 (solo fundido) o 1
+static float g_transTopU = 0, g_transBottomU = 0;
 static RECT g_outlineRc = {0, 0, 0, 0};
-static ULONGLONG g_popAt = 0, g_pulseT0 = 0, g_lastFrame = 0;
 
 // Usuario e icono del juego
 static std::wstring g_userName;
 static std::unique_ptr<G::Bitmap> g_avatar;
 static std::unique_ptr<G::Bitmap> g_gameIcon;
 static std::wstring g_gameIconPath;
+static std::map<std::wstring, std::unique_ptr<G::Bitmap>> g_appIcons;  // vacío = aún no, o no tiene
 
+#if PSMENU_VISTAS
 // Imágenes de prueba del panel
 static int g_viewCount = 0;
 static std::vector<std::wstring> g_viewsDone;
+#endif
 
 static void MarkDirty() { g_dirty = true; }
 
@@ -267,6 +322,12 @@ static void Toast(const std::wstring& text, ULONGLONG ms = 2200) {
     g_toast = text;
     g_toastUntil = GetTickCount64() + ms;
     MarkDirty();
+}
+
+// Aviso de algo que no ha salido bien: con su sonido.
+static void ErrorToast(const std::wstring& text, ULONGLONG ms = 3000) {
+    Toast(text, ms);
+    if (g_anim != Anim::Hidden && g_anim != Anim::Closing) snd::Play(snd::Error);
 }
 
 static std::wstring Percent(float v) {
@@ -280,8 +341,13 @@ static float Step(float v, int dir) {
     return std::max(0.0f, std::min(1.0f, r));
 }
 
-static float EaseOut(float t) { return 1 - (1 - t) * (1 - t) * (1 - t); }
-static float EaseIn(float t) { return t * t * t; }
+static double NowMs() {
+    static LARGE_INTEGER freq = {};
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return t.QuadPart * 1000.0 / freq.QuadPart;
+}
 
 // ===========================================================================
 // Abrir / cerrar el menú (declaraciones)
@@ -290,6 +356,17 @@ static bool MenuVisible() { return g_anim == Anim::Opening || g_anim == Anim::Sh
 static void OpenMenu();
 static void CloseMenu(bool sound = true);
 static void ApplyGeometry();
+
+static bool g_bumped = false;  // el tope ya sonó mientras mantienes pulsado
+static void BumpSound() {
+    if (!g_bumped) snd::Play(snd::Bump);
+    g_bumped = true;
+}
+
+static void PressDip() {  // rebote al pulsar
+    g_pop.v = 1;
+    g_pop.target = 0;
+}
 
 // Cierra el menú y, cuando ya no se ve, hace la acción (para que no salga en
 // las capturas y para que la app elegida pueda ponerse delante).
@@ -312,39 +389,15 @@ static Entry Info(const std::wstring& text) {
     return e;
 }
 
-static std::vector<Entry> BuildMusic() {
-    std::vector<Entry> v;
-    Entry e;
-    e.icon = L"\uE768";
-    e.label = L"Reproducir / pausar";
-    e.press = [] {
-        sys::MediaPlayPause();
-        LogLine(L"Musica: reproducir/pausar");
-        Toast(L"Reproducir / pausar enviado");
-    };
-    v.push_back(e);
-    e = Entry();
-    e.icon = L"\uE893";
-    e.label = L"Siguiente canción";
-    e.press = [] {
-        sys::MediaNext();
-        LogLine(L"Musica: siguiente");
-        Toast(L"Siguiente canción");
-    };
-    v.push_back(e);
-    e = Entry();
-    e.icon = L"\uE892";
-    e.label = L"Canción anterior";
-    e.press = [] {
-        sys::MediaPrevious();
-        LogLine(L"Musica: anterior");
-        Toast(L"Canción anterior");
-    };
-    v.push_back(e);
-    v.push_back(Info(L"Funciona con YouTube Music (app o navegador)."));
-    v.push_back(Info(L"Portada, Top y tus playlists: en una próxima fase."));
-    return v;
-}
+static std::vector<Entry> BuildMusic();
+static void ExportLog();
+static void RequestAppIcon(const std::wstring& path);
+static void TickMusic(ULONGLONG now);
+static void StopPear();
+static void LoadDiscord();
+static void ScheduleEngine();
+static void Pop();
+static void BeginTransition(int dir, float topU = 0, float bottomU = 0, int slide = 2);
 
 static std::vector<Entry> BuildAppVolumes() {
     std::vector<Entry> v;
@@ -366,6 +419,18 @@ static std::vector<Entry> BuildAppVolumes() {
     return v;
 }
 
+// "Altavoces (Tarjeta)": el nombre arriba y la tarjeta debajo, sin partir palabras.
+static void DeviceName(Entry& e, const std::wstring& name) {
+    e.oneLine = true;
+    e.label = name;
+    const size_t cut = name.find(L" (");
+    if (cut != std::wstring::npos && cut > 0 && name.back() == L')') {
+        e.label = name.substr(0, cut);
+        e.detail = name.substr(cut + 2, name.size() - cut - 3);
+        e.twoLines = true;
+    }
+}
+
 static std::vector<Entry> BuildOutputs() {
     std::vector<Entry> v;
     auto devs = audio::ListOutputs();
@@ -374,17 +439,17 @@ static std::vector<Entry> BuildOutputs() {
         Entry e;
         e.kind = Kind::Radio;
         e.icon = L"\uE7F5";
-        e.label = d.name;
+        DeviceName(e, d.name);
         e.on = d.isDefault;
         std::wstring id = d.id, name = d.name;
         e.press = [id, name] {
             if (audio::SetDefaultDevice(id)) {
                 snd::DeviceChanged();
                 Toast(L"Ahora suena por: " + name);
-                LogLine(L"Salida cambiada a: " + name);
+                LogLine(L"Salida de sonido cambiada");
             } else {
-                Toast(L"Windows no dejó cambiar la salida");
-                LogLine(L"ERROR al cambiar la salida a: " + name);
+                ErrorToast(L"Windows no dejó cambiar la salida. Prueba con otra.");
+                LogLine(L"ERROR al cambiar la salida de sonido");
             }
         };
         v.push_back(e);
@@ -413,16 +478,16 @@ static std::vector<Entry> BuildMic() {
         Entry e;
         e.kind = Kind::Radio;
         e.icon = L"\uE720";
-        e.label = d.name;
+        DeviceName(e, d.name);
         e.on = d.isDefault;
         std::wstring id = d.id, name = d.name;
         e.press = [id, name] {
             if (audio::SetDefaultDevice(id)) {
                 Toast(L"Micrófono: " + name);
-                LogLine(L"Microfono cambiado a: " + name);
+                LogLine(L"Microfono cambiado");
             } else {
-                Toast(L"Windows no dejó cambiar el micrófono");
-                LogLine(L"ERROR al cambiar el microfono a: " + name);
+                ErrorToast(L"Windows no dejó cambiar el micrófono. Prueba con otro.");
+                LogLine(L"ERROR al cambiar el microfono");
             }
         };
         v.push_back(e);
@@ -434,7 +499,7 @@ static std::wstring BatteryText();
 static std::vector<Entry> BuildController();
 
 static std::vector<Entry> BuildSound() {
-    std::vector<Entry> v;
+    std::vector<Entry> v = BuildOutputs();  // primero, por dónde suena
     float vol = 0;
     bool muted = false;
     if (audio::GetMaster(vol, muted)) {
@@ -451,23 +516,13 @@ static std::vector<Entry> BuildSound() {
     Entry apps;
     apps.kind = Kind::Submenu;
     apps.icon = L"\uE8D6";
-    apps.label = L"Volumen de cada app";
+    apps.label = L"Volumen por app";
     apps.press = [] { Push(L"Volumen de cada app", BuildAppVolumes, true); };
     v.push_back(apps);
 
-    std::wstring outName = L"—", micName = L"—";
-    for (const auto& d : audio::ListOutputs())
-        if (d.isDefault) outName = d.name;
+    std::wstring micName = L"—";
     for (const auto& d : audio::ListInputs())
         if (d.isDefault) micName = d.name;
-
-    Entry out;
-    out.kind = Kind::Submenu;
-    out.icon = L"\uE7F5";
-    out.label = L"Salida de audio";
-    out.detail = outName;
-    out.press = [] { Push(L"Salida de audio", BuildOutputs, true); };
-    v.push_back(out);
 
     Entry mic;
     mic.kind = Kind::Submenu;
@@ -488,21 +543,67 @@ static std::vector<Entry> BuildSound() {
     return v;
 }
 
-static std::vector<Entry> BuildDiscord() {
-    std::vector<Entry> v;
-    v.push_back(Info(L"Llega en la próxima fase:"));
-    v.push_back(Info(L"·  Silenciar el micro y ensordecer"));
-    v.push_back(Info(L"·  Llamar a tus amigos favoritos"));
-    v.push_back(Info(L"·  Entrar a canales de voz"));
-    return v;
+// Abre Discord. Si no está instalado, lo dice sin cerrar el menú.
+static void OpenDiscord() {
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CLASSES_ROOT, L"discord", 0, KEY_READ, &key) != ERROR_SUCCESS) {
+        ErrorToast(L"No encuentro Discord en este PC. Instálalo y prueba otra vez.", 4000);
+        LogLine(L"Party: Discord no esta instalado");
+        return;
+    }
+    RegCloseKey(key);
+    AfterClose([] {
+        const auto r = reinterpret_cast<INT_PTR>(
+            ShellExecuteW(nullptr, L"open", L"discord://", nullptr, nullptr, SW_SHOWNORMAL));
+        if (r > 32) {
+            LogLine(L"Party: Discord abierto");
+            return;
+        }
+        Logf(L"Party: ERROR al abrir Discord (%d)", static_cast<int>(r));
+        snd::Press press;  // que no suenen "abrir" y "error" a la vez
+        OpenMenu();
+        ErrorToast(L"No se pudo abrir Discord. Ábrelo desde el escritorio.", 4000);
+    });
 }
+
+static std::vector<Entry> BuildParty();  // en app_discord.inc
+static std::wstring PartyBadge();
+static void TickDiscord(ULONGLONG now);
+
+// Archivos de texto pequeños (UTF-8) en la carpeta de datos, escritos "de golpe".
+static std::string ReadTextFile(const std::wstring& path) {
+    std::string out;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return out;
+    char buf[4096];
+    DWORD n = 0;
+    while (out.size() < 65536 && ReadFile(f, buf, sizeof(buf), &n, nullptr) && n) out.append(buf, n);
+    CloseHandle(f);
+    return out;
+}
+
+static bool WriteTextFile(const std::wstring& path, const std::string& text) {
+    const std::wstring tmp = path + L".tmp";
+    HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD n = 0;
+    bool ok = WriteFile(f, text.data(), static_cast<DWORD>(text.size()), &n, nullptr) && n == text.size();
+    CloseHandle(f);
+    ok = ok && MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+    if (!ok) DeleteFileW(tmp.c_str());
+    return ok;
+}
+
+#include "app_music.inc"
+#include "app_discord.inc"
 
 static std::vector<Entry> BuildCapture() {
     std::vector<Entry> v;
     bool nv = g_captureTool == sys::CaptureTool::Nvidia;
     Entry e;
     e.icon = L"\uE722";
-    e.label = L"Captura de pantalla";
+    e.label = L"Capturar pantalla";
     e.press = [] {
         LogLine(L"Captura de pantalla pedida");
         AfterClose([] { sys::Screenshot(g_captureTool); });
@@ -511,8 +612,8 @@ static std::vector<Entry> BuildCapture() {
 
     e = Entry();
     e.icon = L"\uE714";
-    e.label = L"Guardar los últimos segundos";
-    e.detail = nv ? L"Repetición instantánea de NVIDIA" : L"Grabación en segundo plano de Windows";
+    e.label = L"Guardar repetición";
+    e.detail = nv ? L"Repetición de NVIDIA" : L"Grabación de Windows";
     e.press = [] {
         LogLine(L"Guardar repeticion pedida");
         AfterClose([] { sys::SaveReplay(g_captureTool); });
@@ -521,7 +622,7 @@ static std::vector<Entry> BuildCapture() {
 
     e = Entry();
     e.icon = L"\uE7C8";
-    e.label = L"Empezar / parar grabación";
+    e.label = L"Grabar / parar";
     e.press = [] {
         LogLine(L"Grabar/parar pedido");
         AfterClose([] { sys::ToggleRecording(g_captureTool); });
@@ -531,16 +632,16 @@ static std::vector<Entry> BuildCapture() {
     if (nv) {
         e = Entry();
         e.icon = L"\uE7E8";
-        e.label = L"Encender / apagar la repetición";
-        e.detail = L"Tiene que estar encendida para guardar";
+        e.label = L"Repetición sí / no";
+        e.detail = L"Debe estar encendida";
         e.press = [] {
             LogLine(L"Encender/apagar repeticion pedido");
             AfterClose([] { sys::ToggleInstantReplay(); });
         };
         v.push_back(e);
     }
-    v.push_back(Info(nv ? L"Usa la app de NVIDIA (cámbialo en Ajustes)."
-                        : L"Usa la Xbox Game Bar (cámbialo en Ajustes)."));
+    v.push_back(Info(nv ? L"Usa la app de NVIDIA (cámbialo en Personalizar)."
+                        : L"Usa la Xbox Game Bar (cámbialo en Personalizar)."));
     return v;
 }
 
@@ -622,7 +723,8 @@ static std::vector<Entry> BuildController() {
         g_blockOn = ok;
         g_blockMessage = ok ? L"" : msg;
         sys::SetSetting(L"Bloqueo", ok ? 1 : 0);
-        Toast(msg, 4000);
+        if (ok) Toast(msg, 4000);
+        else ErrorToast(msg, 4000);
         LogLine(L"Bloqueo: " + msg);
         g_driverText = blocker::DriverReport();
     };
@@ -644,10 +746,12 @@ static std::vector<Entry> BuildController() {
             bool ok = blocker::Enable(g_padType, msg);
             g_blockOn = ok;
             g_blockMessage = ok ? L"" : msg;
-            Toast(ok ? L"Ahora los juegos ven un mando " +
-                           std::wstring(g_padType == blocker::PadType::Xbox ? L"Xbox" : L"PS4")
-                     : msg,
-                  3500);
+            if (ok)
+                Toast(L"Ahora los juegos ven un mando " +
+                          std::wstring(g_padType == blocker::PadType::Xbox ? L"Xbox" : L"PS4"),
+                      3500);
+            else
+                ErrorToast(msg, 3500);
         }
     };
     e.adjust = cyclePad;
@@ -662,7 +766,7 @@ static std::vector<Entry> BuildSettings() {
     Entry e;
     e.kind = Kind::Toggle;
     e.icon = L"\uE7E8";
-    e.label = L"Arrancar con Windows";
+    e.label = L"Abrir al iniciar";
     e.on = sys::AutostartEnabled();
     bool cur = e.on;
     e.press = [cur] {
@@ -671,7 +775,7 @@ static std::vector<Entry> BuildSettings() {
             Toast(!cur ? L"PS Menu arrancará solo con Windows" : L"Ya no arrancará con Windows");
             Logf(L"Arranque con Windows: %ls", !cur ? L"si" : L"no");
         } else {
-            Toast(err);
+            ErrorToast(err + L". Prueba otra vez.");
             LogLine(L"ERROR arranque con Windows: " + err);
         }
     };
@@ -708,7 +812,7 @@ static std::vector<Entry> BuildSettings() {
     e = Entry();
     e.kind = Kind::Choice;
     e.icon = L"\uE916";
-    e.label = L"Mantener PS para abrir";
+    e.label = L"Mantener PS";
     {
         // 450 -> "0,45 s"; 700 -> "0,7 s"; 1000 -> "1 s"
         wchar_t buf[16];
@@ -748,8 +852,8 @@ static std::vector<Entry> BuildSettings() {
 
     e = Entry();
     e.icon = L"\uE8B7";
-    e.label = L"Sonidos e iconos propios";
-    e.detail = L"Abre la carpeta para poner tus archivos";
+    e.label = L"Iconos y sonidos";
+    e.detail = L"Tus propios archivos";
     e.press = [] {
         LogLine(L"Abrir carpeta de personalizar");
         AfterClose([] {
@@ -759,7 +863,15 @@ static std::vector<Entry> BuildSettings() {
     };
     v.push_back(e);
 
-    v.push_back(Info(std::wstring(L"PS Menu · ") + kVersionText));
+    e = Entry();
+    e.icon = L"\uE8A7";
+    e.label = L"Registro para fallos";
+    e.detail = L"Copiarlo para enviarlo";
+    e.twoLines = true;
+    e.press = [] { ExportLog(); };
+    v.push_back(e);
+
+    v.push_back(Info(std::wstring(L"PS Menu ") + kVersionText));
     return v;
 }
 
@@ -769,17 +881,19 @@ static bool HasGame() { return g_game.hwnd && IsWindow(g_game.hwnd) && !sys::IsS
 static std::vector<Entry> BuildCloseFly() {
     std::vector<Entry> v;
     if (!HasGame()) {
-        v.push_back(Info(L"No hay ninguna app delante."));
+        v.push_back(Info(L"No hay ningún juego abierto"));
         return v;
     }
     sys::WindowInfo game = g_game;
     Entry e;
     e.icon = L"\uE711";
     e.label = L"Cerrar " + game.app;
+    e.oneLine = true;
+    e.shortLabel = L"Cerrar";  // si no cabe: "Cerrar" arriba y la app debajo
     e.confirm = true;
     e.confirmText = L"Pulsa ✕ otra vez para cerrar " + game.app;
     e.press = [game] {
-        LogLine(L"Cerrar app: " + game.app);
+        LogLine(L"Cerrar aplicacion pedido");
         AfterClose([game] { sys::CloseApp(game.hwnd); });
     };
     v.push_back(e);
@@ -791,9 +905,10 @@ static std::vector<Entry> BuildCloseFly() {
     e.confirm = true;
     e.confirmText = L"Pulsa ✕ otra vez para forzar el cierre de " + game.app;
     e.press = [game] {
-        LogLine(L"Forzar cierre: " + game.app);
+        LogLine(L"Forzar cierre pedido");
         bool ok = sys::ForceClose(game.pid);
-        Toast(ok ? L"Cerrado a la fuerza" : L"Windows no dejó forzar el cierre");
+        if (ok) Toast(L"Cerrado a la fuerza");
+        else ErrorToast(L"Windows no dejó forzar el cierre. Ciérrala desde el Administrador de tareas.", 4000);
     };
     v.push_back(e);
     v.push_back(Info(L"Guarda la partida antes de cerrar."));
@@ -814,17 +929,24 @@ static std::vector<Entry> BuildGameFly() {
     std::vector<sys::WindowInfo> others;
     for (const auto& w : wins)
         if (w.hwnd != g_game.hwnd) others.push_back(w);
-    v.push_back(Info(others.empty() ? L"No hay otras apps abiertas." : L"Otras apps abiertas:"));
+    v.push_back(Info(others.empty() ? L"No hay otras apps abiertas." : L"Otras apps (□ la cierra):"));
     for (const auto& w : others) {
         Entry e;
         e.icon = L"\uE737";
         e.label = w.app;
+        e.oneLine = e.twoLines = true;
         if (w.title != w.app) e.detail = w.title;
+        // Las apps de la Tienda van dentro de una ventana de Windows sin su icono.
+        const size_t cut = w.exePath.find_last_of(L"\\/");
+        if (cut != std::wstring::npos && lstrcmpiW(w.exePath.c_str() + cut + 1, L"ApplicationFrameHost.exe") != 0) {
+            e.appIcon = w.exePath;
+            RequestAppIcon(w.exePath);
+        }
         HWND h = w.hwnd;
         std::wstring name = w.app;
-        e.press = [h, name] {
-            LogLine(L"Cambiar a: " + name);
-            AfterClose([h, name] {
+        e.press = [h] {
+            LogLine(L"Cambiar de ventana pedido");
+            AfterClose([h] {
                 bool ok = sys::SwitchTo(h);
                 Logf(L"Cambio de ventana: %ls", ok ? L"ok" : L"Windows no dejo");
             });
@@ -833,7 +955,7 @@ static std::vector<Entry> BuildGameFly() {
         e.squareConfirm = true;
         e.squareConfirmText = L"Pulsa □ otra vez para cerrar " + w.app;
         e.square = [h, name] {
-            LogLine(L"Cerrar ventana: " + name);
+            LogLine(L"Cerrar ventana pedido");
             sys::CloseApp(h);
             Toast(L"Cerrando " + name);
         };
@@ -854,22 +976,26 @@ static std::vector<Entry> BuildMain() {
         e.flyout = std::move(fly);
         v.push_back(e);
     };
-    if (HasGame()) item(L"\uE711", L"Cerrar aplicación", BuildCloseFly);
-    item(L"\uE767", L"Sonido/Dispositivos", BuildSound);
+    // Siempre en el mismo orden y sitio (como en la PS4).
+    item(L"\uE711", L"Cerrar aplicación", BuildCloseFly);
+    v.back().dim = !HasGame();
+    item(L"\uF001", L"Sonido/Dispositivos", BuildSound);
+    item(L"\uE8D6", L"Música", BuildMusic);
+    v.back().tile = true;
     {
         Entry t;
         t.kind = Kind::Submenu;
         t.thumb = true;
         t.label = HasGame() ? g_game.app : L"Escritorio";
-        t.detail = HasGame() ? L"Jugando ahora" : L"Nada abierto delante";
         t.flyout = BuildGameFly;
         v.push_back(t);
     }
-    item(L"\uE8D6", L"Música", BuildMusic);
-    item(L"\uE716", L"Discord", BuildDiscord);
+    item(L"\uF004", L"Party", BuildParty);
+    v.back().detail = PartyBadge();
+    v.back().sep = true;
     item(L"\uE722", L"Capturas", BuildCapture);
-    item(L"\uE7E8", L"Alimentación", BuildPower);
-    item(L"\uE713", L"Ajustes", BuildSettings);
+    item(L"\uF002", L"Energía", BuildPower);
+    item(L"\uF003", L"Personalizar", BuildSettings);
     return v;
 }
 
@@ -880,99 +1006,159 @@ struct Slot {
     float x = 0, y = 0, w = 0, h = 0;  // en unidades, ya con el desplazamiento aplicado
 };
 static std::vector<Slot> g_slots;   // opciones de la pantalla (o de la lista izquierda)
-static std::vector<Slot> g_fslots;  // opciones del desplegable
+static std::vector<Slot> g_fslots;  // opciones de la columna derecha
 static bool g_moreAbove = false, g_moreBelow = false, g_fMoreAbove = false, g_fMoreBelow = false;
-static Slot g_flyBox;               // caja del desplegable
-static float g_flyPointY = 0;       // altura de la flechita que apunta a la opción
-static const float kRowX = 46.0f, kRowW = 969.0f, kGap = 4.0f;
-static const float kLeftX = 46.0f, kLeftW = 464.0f;      // lista izquierda del menú principal
-static const float kFlyX = 534.0f, kFlyW = 496.0f;       // caja del desplegable
-static const float kFlyPad = 12.0f;
-
+static float g_totalL = 0, g_totalR = 0;  // alto de cada lista entera
+static float g_cutL = 0, g_cutR = 0;      // hasta dónde se ven filas enteras
+static const float kRowX = 99.0f, kRowW = 874.0f;      // pantallas de más adentro
+static const float kLeftX = 99.0f, kLeftW = 438.0f;    // columna izquierda del menú principal
+static const float kRightX = 573.0f, kRightW = 400.0f;  // columna derecha
+static const float kPitch = 84.0f;                      // de una fila a la siguiente
+static const float kSepExtra = 21.0f;                   // hueco de más en la raya
+static const float kFrameGrow = 4.0f;                   // el marco sobresale de la fila (mide 92)
+static const float kIconBox = 43.0f, kTileU = 65.0f;
 static bool Selectable(const Entry& e) { return e.kind != Kind::Info; }
 
-static int InfoLines(const Entry& e, float width) {
-    float perLine = width / 12.0f;  // letra de 25 unidades: ~12 unidades por carácter
-    int lines = static_cast<int>(std::ceil(e.label.size() / std::max(1.0f, perLine)));
-    return std::max(1, std::min(3, lines));
+static const float kCtlSpace = 48.0f;  // sitio de la casilla o el botón redondo
+// Dónde van el icono, el texto y el borde derecho, según la columna.
+static bool RightColumn(float x) { return x > 400.0f; }
+static float IconCx(float x) { return x + (RightColumn(x) ? 45.0f : 45.5f); }
+static float TextX(float x) { return x + 100.0f; }
+static float RightEdge(float x, float w) {
+    if (RightColumn(x)) return x + w - 8.0f;  // sin tocar el marco
+    return w < 500.0f ? x + w - 16.0f : x + w - 18.0f;  // 521 / 955
 }
 
-static float RowH(const Entry& e, bool narrow, float width) {
-    if (e.kind == Kind::Info) return narrow ? 22.0f + 32.0f * InfoLines(e, width - 40) : 58.0f;
-    if (e.kind == Kind::Slider) return 116;
-    if (narrow && e.kind == Kind::Choice) return 102;
-    if (e.thumb || (!e.detail.empty() && e.kind != Kind::Choice)) return 102;
-    return 85;
+static const wchar_t* kFontTitle = L"Segoe UI Light";
+static const wchar_t* kFontLight = L"Segoe UI Semilight";
+static const wchar_t* kFontText = L"Segoe UI";
+static const wchar_t* kFontSym = L"Segoe UI Symbol";
+static std::wstring g_iconFont = L"Segoe MDL2 Assets";
+
+// Para medir textos sin estar dibujando.
+static std::unique_ptr<G::Bitmap> g_measureBmp;
+static std::unique_ptr<G::Graphics> g_measure;
+static float MeasureU(G::Graphics& g, const std::wstring& s, const std::wstring& fam, float sizeU, int style);
+static float TextW(const std::wstring& s, const wchar_t* fam, float size);
+static float WrapH(const std::wstring& s, const wchar_t* fam, float size, float w);
+static float InkW(const std::wstring& s, const wchar_t* fam, float em);
+
+// Tamaños de letra, calculados al arrancar con la letra real para que las
+// palabras midan lo mismo que en la foto.
+struct TypeSizes {
+    float title, label, name, small;          // tamaño de letra (unidades)
+    float capTitle, capLabel, capName, capSmall;  // alto de las mayúsculas
+};
+static const TypeSizes& Type();
+
+// Reparto de una fila: el nombre, lo que va en la línea pequeña y el alto.
+struct RowPlan {
+    std::wstring line1, line2;
+    bool side = false;  // texto corto a la derecha, como "2/8"
+    float h = kPitch;
+};
+
+static std::wstring SymbolSpaced(const std::wstring& s);
+
+static RowPlan PlanRow(const Entry& e, float x, float w) {
+    RowPlan p;
+    const float right = RightEdge(x, w);
+    if (e.kind == Kind::Info) {
+        const float th = WrapH(SymbolSpaced(e.label), kFontText, 23, right - (IconCx(x) - 21));
+        p.h = std::max(48.0f, th + 20);
+        return p;
+    }
+    const float em = Type().label;
+    const float ctl = (e.kind == Kind::Toggle || e.kind == Kind::Radio) ? kCtlSpace : 0.0f;
+    const float avail = right - TextX(x) - ctl - (e.badges & 1 ? 34.0f : 0.0f) - (e.badges & 2 ? 34.0f : 0.0f);
+    p.line1 = e.label;
+    const bool fits = InkW(e.label, kFontLight, em) <= avail + 0.5f;
+    if (!fits && !e.shortLabel.empty() && e.label.size() > e.shortLabel.size() + 1) {
+        p.line1 = e.shortLabel;
+        p.line2 = e.label.substr(e.shortLabel.size() + 1);
+    } else if (!fits && !e.thumb && !e.twoLines && !e.oneLine && e.kind != Kind::Slider) {  // el resto, en la línea pequeña
+        size_t cut = e.label.find(L" (");
+        std::wstring rest;
+        if (cut != std::wstring::npos && cut > 0) {
+            rest = e.label.substr(cut + 2);
+            if (!rest.empty() && rest.back() == L')') rest.pop_back();
+        } else {
+            cut = e.label.rfind(L' ');
+            while (cut != std::wstring::npos && cut > 0 && InkW(e.label.substr(0, cut), kFontLight, em) > avail)
+                cut = e.label.rfind(L' ', cut - 1);
+            if (cut != std::wstring::npos && cut > 0) rest = e.label.substr(cut + 1);
+        }
+        if (!rest.empty()) {
+            p.line1 = e.label.substr(0, cut);
+            p.line2 = rest;
+        }
+    }
+    if (!e.detail.empty() && e.kind != Kind::Slider && e.kind != Kind::Choice) {
+        const float dw = InkW(e.detail, kFontLight, Type().small);
+        if (!e.twoLines && p.line2.empty() && (e.kind == Kind::Submenu || e.kind == Kind::Action) && dw <= 90 &&
+            InkW(e.label, kFontLight, em) + dw + 16 <= avail)
+            p.side = true;
+        else
+            p.line2 = p.line2.empty() ? e.detail : p.line2 + L" · " + e.detail;
+    }
+    return p;
 }
 
 // Pone las filas una debajo de otra y mueve la lista para que la elegida se vea.
-static void PlaceList(std::vector<Entry>& entries, int sel, float& scroll, std::vector<Slot>& slots, float x, float w,
-                      float top, float bottom, bool narrow, bool& above, bool& below) {
+// Devuelve el alto de la lista entera.
+static float PlaceList(std::vector<Entry>& entries, int sel, float& scroll, std::vector<Slot>& slots, float x, float w,
+                       float top, float bottom, bool& above, bool& below, float& cut) {
     size_t n = entries.size();
     slots.assign(n, Slot());
-    float y = 0;
+    float y = 0, total = 0;
     for (size_t i = 0; i < n; ++i) {
-        float h = RowH(entries[i], narrow, w);
+        const float h = PlanRow(entries[i], x, w).h;
         slots[i].x = x;
         slots[i].y = y;
         slots[i].w = w;
         slots[i].h = h;
-        y += h + kGap;
+        total = y + h;
+        y += h + (entries[i].sep ? kSepExtra : 0);
     }
-    float total = n ? y - kGap : 0;
-    float avail = bottom - top;
+    const float avail = bottom - top;
     if (sel >= 0 && sel < static_cast<int>(n)) {
         bool firstSelectable = true;
         for (int i = 0; i < sel; ++i)
             if (Selectable(entries[i])) firstSelectable = false;
         const Slot& sl = slots[sel];
         if (firstSelectable) scroll = 0;  // así se ven los textos de arriba
-        if (sl.y < scroll) scroll = sl.y;
+        float first = sl.y;  // con el título de su sección, si lo tiene justo encima
+        if (sel > 0 && entries[sel - 1].header) first = slots[sel - 1].y;
+        if (first < scroll) scroll = first;
         if (sl.y + sl.h > scroll + avail) scroll = sl.y + sl.h - avail;
     }
     scroll = std::max(0.0f, std::min(scroll, std::max(0.0f, total - avail)));
+    if (scroll > 0.5f)  // arriba siempre empieza una fila entera
+        for (const auto& sl : slots)
+            if (sl.y >= scroll - 0.5f) {
+                scroll = sl.y;
+                break;
+            }
+    cut = 0;
+    for (const auto& sl : slots)
+        if (sl.y + sl.h - scroll <= avail + 0.5f) cut = std::max(cut, sl.y + sl.h - scroll);
+    cut += top;
     for (auto& sl : slots) sl.y += top - scroll;
     above = scroll > 0.5f;
     below = total - scroll > avail + 0.5f;
-}
-
-static float ListHeight(const std::vector<Entry>& entries, bool narrow, float w) {
-    float y = 0;
-    for (const auto& e : entries) y += RowH(e, narrow, w) + kGap;
-    return entries.empty() ? 0 : y - kGap;
+    return total;
 }
 
 static void Layout(Screen& s) {
     g_fslots.clear();
     g_fMoreAbove = g_fMoreBelow = false;
-    if (!s.main) {
-        PlaceList(s.entries, s.sel, s.scroll, g_slots, kRowX, kRowW, kListTopU, ListBottomU(), false, g_moreAbove,
-                  g_moreBelow);
-        return;
-    }
-    PlaceList(s.entries, s.sel, s.scroll, g_slots, kLeftX, kLeftW, kListTopU, ListBottomU(), false, g_moreAbove,
-              g_moreBelow);
-    // Caja del desplegable: empieza a la altura de la opción elegida (si cabe).
-    const float innerW = kFlyW - 2 * kFlyPad;
-    float content = ListHeight(s.fly, true, innerW);
-    float maxH = ListBottomU() - kListTopU + 2 * kFlyPad;
-    float boxH = std::min(content + 2 * kFlyPad, maxH);
-    if (s.fly.empty()) boxH = 0;
-    float itemTop = kListTopU, itemCy = kListTopU + 40;
-    if (s.sel >= 0 && s.sel < static_cast<int>(g_slots.size())) {
-        itemTop = g_slots[s.sel].y;
-        itemCy = itemTop + g_slots[s.sel].h / 2;
-    }
-    float top = itemTop - kFlyPad;
-    top = std::min(top, ListBottomU() + kFlyPad - boxH);
-    top = std::max(top, kListTopU - kFlyPad);
-    g_flyBox.x = kFlyX;
-    g_flyBox.y = top;
-    g_flyBox.w = kFlyW;
-    g_flyBox.h = boxH;
-    g_flyPointY = std::max(top + 24, std::min(itemCy, top + boxH - 24));
-    PlaceList(s.fly, s.focus == 1 ? s.fsel : -1, s.fscroll, g_fslots, kFlyX + kFlyPad, innerW, top + kFlyPad,
-              top + boxH - kFlyPad, true, g_fMoreAbove, g_fMoreBelow);
+    g_totalR = 0;
+    g_totalL = PlaceList(s.entries, s.sel, s.scroll, g_slots, s.main ? kLeftX : kRowX, s.main ? kLeftW : kRowW,
+                         kListTopU, ListBottomU(), g_moreAbove, g_moreBelow, g_cutL);
+    // La columna derecha empieza siempre a la altura de la primera opción.
+    if (s.main)
+        g_totalR = PlaceList(s.fly, s.focus == 1 ? s.fsel : -1, s.fscroll, g_fslots, kRightX, kRightW, kListTopU,
+                             ListBottomU(), g_fMoreAbove, g_fMoreBelow, g_cutR);
 }
 
 static void ClampList(std::vector<Entry>& entries, int& sel) {
@@ -1003,9 +1189,6 @@ static bool HasSelectable(const std::vector<Entry>& entries) {
     return false;
 }
 
-static std::wstring g_flyKey;        // de qué opción es el desplegable que se ve
-static bool g_flyChanged = false;    // hay que animar el desplegable nuevo
-
 // Vuelve a construir el desplegable de la opción elegida a la izquierda.
 static void RebuildFly(Screen& s) {
     if (!s.main) return;
@@ -1017,7 +1200,6 @@ static void RebuildFly(Screen& s) {
     }
     if (key != g_flyKey) {
         g_flyKey = key;
-        g_flyChanged = true;
         s.fsel = 0;
         s.fscroll = 0;
         s.focus = 0;
@@ -1029,18 +1211,29 @@ static void RebuildFly(Screen& s) {
 static void Rebuild() {
     if (g_stack.empty()) return;
     Screen& s = g_stack.back();
+    const std::string key =
+        s.sel >= 0 && s.sel < static_cast<int>(s.entries.size()) ? s.entries[s.sel].key : std::string();
     s.entries = s.build();
+    if (!key.empty())
+        for (size_t i = 0; i < s.entries.size(); ++i)
+            if (s.entries[i].key == key) s.sel = static_cast<int>(i);
     ClampList(s.entries, s.sel);
     RebuildFly(s);
     MarkDirty();
 }
 
-// Prepara la transición entre pantallas (la pantalla de ahora se guarda).
-static void BeginTransition(int dir) {
-    if (g_anim != Anim::Shown || g_cache.empty()) return;
-    g_prev = g_cache;
-    g_transPending = true;
-    g_transDir = dir;
+// Prepara la transición entre pantallas: lo que se ve ahora (aunque sea a medio
+// cambiar) se guarda y se funde con lo nuevo. slide = 2: desliza según dir.
+static void BeginTransition(int dir, float topU, float bottomU, int slide) {
+    if (!MenuVisible() || g_flat.empty()) return;
+    g_prev = g_flat;
+    g_transOn = true;
+    g_trans.v = 0;
+    g_trans.target = 1;
+    g_transDir = slide == 2 ? dir : slide;
+    g_transTopU = topU;
+    g_transBottomU = bottomU > 0 ? bottomU : FooterLineU() - 4;
+    MarkDirty();
 }
 
 static void Push(const std::wstring& title, std::function<std::vector<Entry>()> build, bool live) {
@@ -1050,13 +1243,14 @@ static void Push(const std::wstring& title, std::function<std::vector<Entry>()> 
     s.build = std::move(build);
     s.live = live;
     s.main = g_stack.empty();
+    s.priv = g_pushPrivate;
     g_stack.push_back(std::move(s));
     g_pendingKey.clear();
     if (g_stack.back().main) g_flyKey.clear();
     Rebuild();
     g_stack.back().sel = 0;
     ClampList(g_stack.back().entries, g_stack.back().sel);
-    LogLine(L"Pantalla: " + title);
+    LogLine(L"Pantalla: " + (g_stack.back().priv ? std::wstring(L"Discord") : title));
 }
 
 static void Pop() {
@@ -1114,10 +1308,14 @@ static bool LeaveFly() {
 // ===========================================================================
 // Dibujo: colores y letras
 // ===========================================================================
-static const G::Color kBg(250, 6, 31, 98);           // el azul del menú rápido de la PS4
-static const G::Color kLine(255, 31, 56, 120);       // líneas separadoras
-static const G::Color kEdge(255, 16, 22, 52);        // borde derecho del panel
-static const G::Color kText(255, 242, 245, 252);
+static const G::Color kBg(250, 3, 33, 106);          // el azul del menú rápido de la PS4
+static const G::Color kLine(255, 49, 77, 151);       // raya de arriba
+static const G::Color kFootLine(255, 57, 84, 153);   // raya del pie
+static const G::Color kEdge(255, 1, 25, 86);         // borde derecho del panel
+static const G::Color kText(255, 235, 240, 255);
+static const G::Color kDim(105, 235, 240, 255);      // opción apagada
+static const G::Color kFrame(255, 225, 235, 255);    // marco de selección
+static const G::Color kTileBlue(255, 0, 68, 160);
 static const G::Color kSub(255, 133, 143, 184);
 static const G::Color kTrack(255, 36, 64, 140);
 static const G::Color kGreen(255, 90, 214, 150);
@@ -1126,14 +1324,8 @@ static const G::Color kAmber(255, 245, 190, 90);
 static const G::Color kToastBg(255, 18, 52, 136);
 static const G::Color kToastLine(255, 64, 104, 190);
 static const G::Color kAvatarBg(255, 32, 96, 200);
-static const G::Color kFlyBg(255, 11, 42, 120);      // caja del desplegable
-static const G::Color kFlyLine(255, 46, 82, 164);
-static const G::Color kHeld(30, 255, 255, 255);      // opción de la izquierda cuyo desplegable usas
-
-static const wchar_t* kFontLight = L"Segoe UI Semilight";
-static const wchar_t* kFontText = L"Segoe UI";
-static const wchar_t* kFontSym = L"Segoe UI Symbol";
-static std::wstring g_iconFont = L"Segoe MDL2 Assets";
+static const G::Color kSep(255, 51, 82, 147);        // raya entre grupos
+static const G::Color kHeld(26, 255, 255, 255);      // opción de la izquierda cuya columna usas
 
 static std::map<std::wstring, std::unique_ptr<G::FontFamily>> g_families;
 static std::map<std::pair<std::wstring, int>, std::unique_ptr<G::Font>> g_fonts;
@@ -1185,6 +1377,121 @@ static float MeasureU(G::Graphics& g, const std::wstring& s, const std::wstring&
     return bounds.Width / g_k;
 }
 
+static G::Graphics& Measurer() {
+    if (!g_measure) {
+        g_measureBmp = std::make_unique<G::Bitmap>(1, 1, PixelFormat32bppPARGB);
+        g_measure = std::make_unique<G::Graphics>(g_measureBmp.get());
+        g_measure->SetTextRenderingHint(G::TextRenderingHintAntiAliasGridFit);
+    }
+    return *g_measure;
+}
+static float TextW(const std::wstring& s, const wchar_t* fam, float size) {
+    return MeasureU(Measurer(), s, fam, size, G::FontStyleRegular);
+}
+static float WrapH(const std::wstring& s, const wchar_t* fam, float size, float w) {
+    if (s.empty()) return 0;
+    G::RectF box;
+    G::StringFormat fmt;
+    Measurer().MeasureString(s.c_str(), -1, FontU(fam, size, G::FontStyleRegular), G::RectF(0, 0, U(w), U(600)), &fmt,
+                             &box);
+    return box.Height / g_k;
+}
+
+// ---------------------------------------------------------------------------
+// Texto colocado al milímetro: se dibuja con el contorno de las letras, así mide
+// lo mismo que se calcula. x = borde izquierdo de la tinta, base = línea base.
+// ---------------------------------------------------------------------------
+static bool ComplexText(const std::wstring& s) {  // chino, japonés, emojis...
+    for (wchar_t c : s)
+        if (c >= 0x2E80) return true;
+    return false;
+}
+
+static std::map<std::pair<std::wstring, std::wstring>, G::RectF> g_inkCache;
+
+// Caja de la tinta con letra de tamaño 1000.
+static G::RectF InkEm(const wchar_t* fam, const std::wstring& s) {
+    if (s.empty()) return G::RectF(0, 0, 0, 0);
+    const auto key = std::make_pair(std::wstring(fam), s);
+    const auto it = g_inkCache.find(key);
+    if (it != g_inkCache.end()) return it->second;
+    G::RectF r(0, 0, 0, 0);
+    if (ComplexText(s)) {
+        G::Font font(Family(fam), 100.0f, G::FontStyleRegular, G::UnitPixel);
+        Measurer().MeasureString(s.c_str(), -1, &font, G::PointF(0, 0), G::StringFormat::GenericTypographic(), &r);
+        r = G::RectF(0, 0, r.Width * 10, r.Height * 10);
+    } else {
+        G::GraphicsPath p;
+        p.AddString(s.c_str(), -1, Family(fam), G::FontStyleRegular, 1000.0f, G::PointF(0, 0),
+                    G::StringFormat::GenericTypographic());
+        p.GetBounds(&r);
+    }
+    if (g_inkCache.size() > 1500) g_inkCache.clear();
+    g_inkCache[key] = r;
+    return r;
+}
+
+static float InkW(const std::wstring& s, const wchar_t* fam, float em) { return InkEm(fam, s).Width * em / 1000.0f; }
+
+static const TypeSizes& Type() {
+    static TypeSizes t;
+    static bool done = false;
+    if (done) return t;
+    done = true;
+    auto size = [](const wchar_t* fam, const wchar_t* sample, float width, float fallback) {
+        const float w = InkEm(fam, sample).Width;
+        const float em = w > 0 ? width * 1000.0f / w : fallback;
+        return std::max(fallback * 0.8f, std::min(fallback * 1.2f, em));
+    };
+    auto cap = [](const wchar_t* fam, float em) { return InkEm(fam, L"H").Height * em / 1000.0f; };
+    t.title = size(kFontTitle, L"Quick Menu", 315.0f, 63.3f);
+    t.label = size(kFontLight, L"Close Application", 253.0f, 34.4f);
+    t.name = size(kFontLight, L"Jonathan", 118.0f, 30.0f);
+    t.capTitle = cap(kFontTitle, t.title);
+    t.capLabel = cap(kFontLight, t.label);
+    t.capName = cap(kFontLight, t.name);
+    t.small = 17.0f * t.label / t.capLabel;
+    t.capSmall = 17.0f;
+    Logf(L"Letras: titulo %.2f (may. %.1f), opciones %.2f (may. %.1f), nombre %.2f", t.title, t.capTitle, t.label,
+         t.capLabel, t.name);
+    return t;
+}
+
+// Devuelve el ancho dibujado. Si no cabe en maxW, se corta con "…".
+static float PathText(G::Graphics& g, std::wstring s, const wchar_t* fam, float em, const G::Color& c, float x,
+                      float base, float maxW = 2000.0f, bool alignRight = false) {
+    if (s.empty() || maxW <= 0) return 0;
+    if (InkW(s, fam, em) > maxW + 0.5f) {
+        size_t lo = 0, hi = s.size();
+        while (lo < hi) {
+            const size_t mid = (lo + hi + 1) / 2;
+            if (InkW(s.substr(0, mid) + L"…", fam, em) <= maxW) lo = mid;
+            else hi = mid - 1;
+        }
+        if (lo > 0 && s[lo - 1] >= 0xD800 && s[lo - 1] < 0xDC00) --lo;  // no partir un emoji
+        while (lo > 0 && s[lo - 1] == L' ') --lo;
+        s = s.substr(0, lo) + L"…";
+    }
+    const G::RectF ink = InkEm(fam, s);
+    const float w = ink.Width * em / 1000.0f;
+    const float ox = alignRight ? x - (ink.X + ink.Width) * em / 1000.0f : x - ink.X * em / 1000.0f;
+    const G::RectF h = InkEm(fam, L"H");
+    const float oy = base - (h.Y + h.Height) * em / 1000.0f;
+    G::SolidBrush br(c);
+    if (ComplexText(s)) {  // letras de otros idiomas: Windows busca la fuente que las tenga
+        g.DrawString(s.c_str(), -1, FontU(fam, em, G::FontStyleRegular), G::PointF(U(ox), U(oy)),
+                     G::StringFormat::GenericTypographic(), &br);
+        return w;
+    }
+    G::GraphicsPath p;
+    p.AddString(s.c_str(), -1, Family(fam), G::FontStyleRegular, 1000.0f, G::PointF(0, 0),
+                G::StringFormat::GenericTypographic());
+    G::Matrix m(U(em) / 1000.0f, 0, 0, U(em) / 1000.0f, U(ox), U(oy));
+    p.Transform(&m);
+    g.FillPath(&br, &p);
+    return w;
+}
+
 static void RoundPath(G::GraphicsPath& p, float x, float y, float w, float h, float r) {
     float d = std::min(r * 2, std::min(w, h));
     if (d <= 0.5f) {
@@ -1217,6 +1524,10 @@ static std::map<std::wstring, CustomIcon> g_customIcons;
 static const wchar_t* IconName(const std::wstring& glyph) {
     if (glyph.size() != 1) return nullptr;
     switch (glyph[0]) {
+        case 0xF001: return L"dispositivos";
+        case 0xF002: return L"energia";
+        case 0xF003: return L"personalizar";
+        case 0xF004: return L"party";
         case 0xE711: return L"cerrar";
         case 0xE7BA: return L"forzar";
         case 0xE767: return L"sonido";
@@ -1233,6 +1544,7 @@ static const wchar_t* IconName(const std::wstring& glyph) {
         case 0xE708: return L"suspender";
         case 0xE72C: return L"reiniciar";
         case 0xE768: return L"reproducir";
+        case 0xE769: return L"pausa";
         case 0xE893: return L"siguiente";
         case 0xE892: return L"anterior";
         case 0xE714: return L"video";
@@ -1241,8 +1553,33 @@ static const wchar_t* IconName(const std::wstring& glyph) {
         case 0xE740: return L"tamano";
         case 0xE916: return L"tiempo";
         case 0xE7F3: return L"sistema";
+        case 0xE7F4: return L"pantalla";
         case 0xE8B7: return L"carpeta";
+        case 0xE896: return L"descargar";
+        case 0xE8A7: return L"abrir";
+        case 0xEB51: return L"corazon";
+        case 0xEB52: return L"corazonlleno";
+        case 0xE8B1: return L"mezclar";
+        case 0xE8EE: return L"repetir";
+        case 0xE8ED: return L"repetir1";
+        case 0xE74F: return L"silencio";
     }
+    return nullptr;
+}
+
+// Nombres antiguos (o parecidos) que también valen para un icono propio.
+static const wchar_t* IconAlias(const std::wstring& name) {
+    if (name == L"dispositivos") return L"sonido";
+    if (name == L"energia") return L"alimentacion";
+    if (name == L"personalizar") return L"ajustes";
+    if (name == L"party") return L"discord";
+    return nullptr;
+}
+// Cómo se dibujan los nombres antiguos.
+static const wchar_t* IconDrawing(const std::wstring& name) {
+    if (name == L"alimentacion") return L"energia";
+    if (name == L"ajustes") return L"personalizar";
+    if (name == L"discord") return L"party";
     return nullptr;
 }
 
@@ -1253,7 +1590,10 @@ static void LoadCustomIcons() {
     const wchar_t* names[] = {L"cerrar", L"forzar", L"sonido", L"musica", L"discord", L"capturas", L"alimentacion",
                               L"ajustes", L"mando", L"aplicaciones", L"ventana", L"microfono", L"altavoz",
                               L"suspender", L"reiniciar", L"reproducir", L"siguiente", L"anterior", L"video",
-                              L"grabar", L"candado", L"tamano", L"tiempo", L"sistema", L"carpeta"};
+                              L"grabar", L"candado", L"tamano", L"tiempo", L"sistema", L"carpeta",
+                              L"dispositivos", L"energia", L"personalizar", L"party", L"pausa", L"silencio",
+                              L"pantalla", L"descargar", L"abrir", L"corazon", L"corazonlleno", L"mezclar",
+                              L"repetir", L"repetir1"};
     const wchar_t* exts[] = {L".png", L".jpg", L".jpeg", L".bmp", L".gif"};
     std::wstring dir = custom::IconsFolder();
     int loaded = 0;
@@ -1284,31 +1624,80 @@ static void LoadCustomIcons() {
         ci.bmp = CopyBitmap(src.get(), 128);
         ci.stamp = stamp;
         if (ci.bmp) ++loaded;
-        else LogLine(L"Aviso: no se pudo leer el icono " + found);
+        else LogLine(L"Aviso: no se pudo leer tu icono " + std::wstring(n));
     }
     static int lastLoaded = -1;
     if (loaded != lastLoaded) Logf(L"Iconos propios: %d", loaded);
     lastLoaded = loaded;
 }
 
-// Icono de una opción: el tuyo si lo has puesto, si no el glifo de Windows.
-static void DrawIcon(G::Graphics& g, const std::wstring& glyph, float x, float y, float w, float h, float sizeU) {
+#include "app_icons.inc"
+
+static G::Bitmap* CustomFor(const wchar_t* name) {
+    if (!name) return nullptr;
+    auto it = g_customIcons.find(name);
+    if (it != g_customIcons.end() && it->second.bmp) return it->second.bmp.get();
+    const wchar_t* alias = IconAlias(name);
+    return alias ? CustomFor(alias) : nullptr;
+}
+
+// Icono de una opción, centrado en (cx, cy): el tuyo si lo has puesto, si no el nuestro.
+static void DrawIcon(G::Graphics& g, const std::wstring& glyph, float cx, float cy, float size, const G::Color& c) {
     const wchar_t* name = IconName(glyph);
-    if (name) {
-        auto it = g_customIcons.find(name);
-        if (it != g_customIcons.end() && it->second.bmp) {
-            float side = sizeU * 1.15f;
-            g.SetInterpolationMode(G::InterpolationModeHighQualityBicubic);
-            g.DrawImage(it->second.bmp.get(), G::RectF(U(x + (w - side) / 2), U(y + (h - side) / 2), U(side), U(side)));
-            return;
-        }
+    if (G::Bitmap* bmp = CustomFor(name)) {
+        const float side = size * 1.15f;
+        g.SetInterpolationMode(G::InterpolationModeHighQualityBicubic);
+        G::ImageAttributes att;
+        G::ColorMatrix m = {{{1, 0, 0, 0, 0}, {0, 1, 0, 0, 0}, {0, 0, 1, 0, 0}, {0, 0, 0, c.GetA() / 255.0f, 0},
+                             {0, 0, 0, 0, 1}}};
+        att.SetColorMatrix(&m);
+        g.DrawImage(bmp, G::RectF(U(cx - side / 2), U(cy - side / 2), U(side), U(side)), 0.0f, 0.0f,
+                    static_cast<float>(bmp->GetWidth()), static_cast<float>(bmp->GetHeight()), G::UnitPixel, &att);
+        return;
     }
-    Txt(g, glyph, g_iconFont, sizeU, G::FontStyleRegular, kText, x, y, w, h, G::StringAlignmentCenter);
+    if (name) {
+        const G::GraphicsState st = g.Save();
+        g.TranslateTransform(U(cx), U(cy));
+        const float k = U(size) / kIconBox;
+        g.ScaleTransform(k, k);
+        const wchar_t* drawing = IconDrawing(name);
+        const bool ok = VectorIcon(g, drawing ? drawing : name, c);
+        g.Restore(st);
+        if (ok) return;
+    }
+    Txt(g, glyph, g_iconFont, size * 0.8f, G::FontStyleRegular, c, cx - size, cy - size, 2 * size, 2 * size,
+        G::StringAlignmentCenter);
 }
 
 // ===========================================================================
 // Dibujo: opciones
 // ===========================================================================
+// Los símbolos de los botones dentro de un texto los dibujamos nosotros: los de la
+// letra salen diminutos. Se deja un hueco del mismo ancho y se pintan encima.
+static bool IsButton(wchar_t c) { return c == 0x2715 || c == 0x25A1 || c == 0x25CB; }  // ✕ □ ○
+
+static std::wstring SymbolSpaced(const std::wstring& s) {
+    std::wstring out;
+    for (wchar_t c : s)
+        if (IsButton(c)) out += L"\u2007\u2007";
+        else out += c;
+    return out;
+}
+
+static void DrawButtonSymbol(G::Graphics& g, wchar_t c, float cx, float cy, float side, const G::Color& color) {
+    G::Pen pen(color, std::max(1.0f, U(side * 0.13f)));
+    pen.SetLineJoin(G::LineJoinRound);
+    const float h = side / 2;
+    if (c == 0x25A1) {
+        g.DrawRectangle(&pen, U(cx - h), U(cy - h), U(side), U(side));
+    } else if (c == 0x25CB) {
+        g.DrawEllipse(&pen, U(cx - h * 1.08f), U(cy - h * 1.08f), U(side * 1.08f), U(side * 1.08f));
+    } else {
+        g.DrawLine(&pen, U(cx - h), U(cy - h), U(cx + h), U(cy + h));
+        g.DrawLine(&pen, U(cx - h), U(cy + h), U(cx + h), U(cy - h));
+    }
+}
+
 static void TxtWrap(G::Graphics& g, const std::wstring& s, const std::wstring& fam, float sizeU, const G::Color& c,
                     float x, float y, float w, float h) {
     if (s.empty() || w <= 0) return;
@@ -1316,30 +1705,114 @@ static void TxtWrap(G::Graphics& g, const std::wstring& s, const std::wstring& f
     G::StringFormat fmt;
     fmt.SetLineAlignment(G::StringAlignmentCenter);
     fmt.SetTrimming(G::StringTrimmingEllipsisWord);
-    g.DrawString(s.c_str(), -1, FontU(fam, sizeU, G::FontStyleRegular), G::RectF(U(x), U(y), U(w), U(h)), &fmt, &br);
+    const std::wstring text = SymbolSpaced(s);
+    G::Font* font = FontU(fam, sizeU, G::FontStyleRegular);
+    G::RectF box(U(x), U(y), U(w), U(h));
+    if (text.size() != s.size()) {  // con símbolos: se centra a mano, para saber dónde queda cada línea
+        fmt.SetLineAlignment(G::StringAlignmentNear);
+        G::RectF used;
+        if (g.MeasureString(text.c_str(), -1, font, box, &fmt, &used) == G::Ok && used.Height < box.Height) {
+            box.Y += (box.Height - used.Height) / 2;
+            box.Height = used.Height + 1;
+        }
+    }
+    g.DrawString(text.c_str(), -1, font, box, &fmt, &br);
+    const G::RectF cap = InkEm(fam.c_str(), L"H");  // centro de las mayúsculas desde arriba de la línea
+    const float middle = (cap.Y + cap.Height / 2) * sizeU / 1000.0f;
+    int at = 0;  // posición en el texto ya con huecos
+    for (wchar_t ch : s) {
+        if (!IsButton(ch)) {
+            ++at;
+            continue;
+        }
+        // El hueco da la posición a lo ancho; la altura, la letra de al lado
+        // (un espacio no dice bien por dónde va la línea).
+        int side = at + 2;
+        while (side < static_cast<int>(text.size()) && (text[side] == L' ' || text[side] == 0x2007)) ++side;
+        if (side >= static_cast<int>(text.size())) {
+            side = at - 1;
+            while (side > 0 && (text[side] == L' ' || text[side] == 0x2007)) --side;
+        }
+        const G::CharacterRange ranges[2] = {G::CharacterRange(at, 2), G::CharacterRange(std::max(0, side), 1)};
+        fmt.SetMeasurableCharacterRanges(2, ranges);
+        G::Region regions[2];
+        G::RectF r, line;
+        if (g.MeasureCharacterRanges(text.c_str(), -1, font, box, &fmt, 2, regions) == G::Ok &&
+            regions[0].GetBounds(&r, &g) == G::Ok && regions[1].GetBounds(&line, &g) == G::Ok && r.Width > 0 &&
+            line.Height > 0)
+            DrawButtonSymbol(g, ch, (r.X + r.Width / 2) / U(1), line.Y / U(1) + middle,
+                             sizeU * 0.66f, c);
+        at += 2;
+    }
 }
 
-static void DrawThumb(G::Graphics& g, float x, float cy) {
-    float s = 67;
+static void FillU(G::Graphics& g, float x, float y, float w, float h, const G::Color& c) {
+    G::SolidBrush b(c);
+    g.FillRectangle(&b, U(x), U(y), U(w), U(h));
+}
+
+// Casilla del juego: cuadrada, con su icono.
+static void DrawThumb(G::Graphics& g, float cx, float cy) {
+    const float s = kTileU, x = cx - s / 2, y = cy - s / 2;
+    FillU(g, x, y, s, s, kTrack);
     if (g_gameIcon) {
         g.SetInterpolationMode(G::InterpolationModeHighQualityBicubic);
-        g.DrawImage(g_gameIcon.get(), G::RectF(U(x), U(cy - s / 2), U(s), U(s)));
+        g.DrawImage(g_gameIcon.get(), G::RectF(U(x), U(y), U(s), U(s)));
         return;
     }
-    FillRoundU(g, x, cy - s / 2, s, s, 8, kTrack);
-    Txt(g, HasGame() ? L"\uE7FC" : L"\uE7F4", g_iconFont, 30, G::FontStyleRegular, kText, x, cy - s / 2, s, s,
-        G::StringAlignmentCenter);
+    DrawIcon(g, HasGame() ? L"\uE7FC" : L"\uE7F4", cx, cy, 40, kText);
 }
 
+#include "app_compose.inc"
+
+// ¿Todavía puede llegar? Si no, se pone una casilla tranquila con nuestra nota.
+static bool CoverLoading(const std::string& url) {
+    return !url.empty() && ytmwin::Downloader::Allowed(url) && !g_coverFailed.count(url);
+}
+
+// Portada dentro de una capa dibujada con GDI+ (menú principal).
+static void DrawCover(G::Graphics& g, const std::string& url, float x, float cy, float s) {
+    if (CoverEntry* e = CoverFind(url)) {
+        G::Bitmap bmp(ytmwin::kCoverSide, ytmwin::kCoverSide, ytmwin::kCoverSide * 4, PixelFormat32bppPARGB,
+                      reinterpret_cast<BYTE*>(e->px.data()));
+        g.SetInterpolationMode(G::InterpolationModeHighQualityBicubic);
+        g.DrawImage(&bmp, G::RectF(U(x), U(cy - s / 2), U(s), U(s)));
+        return;
+    }
+    G::SolidBrush hole(kHole);
+    g.FillRectangle(&hole, U(x), U(cy - s / 2), U(s), U(s));
+    if (!CoverLoading(url)) DrawIcon(g, L"\uE8D6", x + s / 2, cy, s * 0.55f, kSub);
+}
+
+// Portada de lo que suena ahora ("" = nada).
+static std::string MusicCover() {
+    if (!g_pear.Started() || g_ytm.status() != ytm::Status::Ready || g_signIn) return std::string();
+    const ytm::State& s = g_ytm.state();
+    return s.ready && s.playing && !s.video.empty() ? s.img : std::string();
+}
+
+// Casilla de Música: azul con una nota, o la portada si suena algo.
+static void DrawMusicTile(G::Graphics& g, float cx, float cy) {
+    const float s = kTileU;
+    FillU(g, cx - s / 2, cy - s / 2, s, s, kTileBlue);
+    const std::string url = MusicCover();
+    if (!url.empty() && CoverFind(url)) DrawCover(g, url, cx - s / 2, cy, s);
+    else DrawIcon(g, L"\uE8D6", cx, cy, 40, kText);
+}
+
+static const float kCtl = 30.0f;  // casilla de marcar y botón redondo
+
 static void DrawCheckbox(G::Graphics& g, float x, float cy, bool on) {
-    float s = 32;
+    const float s = kCtl;
     G::GraphicsPath p;
     RoundPath(p, U(x), U(cy - s / 2), U(s), U(s), U(4));
     if (on) {
         G::SolidBrush fill(kText);
         g.FillPath(&fill, &p);
-        Txt(g, L"\uE73E", g_iconFont, 21, G::FontStyleRegular, G::Color(255, 6, 31, 98), x, cy - s / 2, s, s,
-            G::StringAlignmentCenter);
+        G::Pen tick(kBg, U(4));
+        tick.SetLineJoin(G::LineJoinRound);
+        const G::PointF t[3] = {{U(x + 7), U(cy)}, {U(x + 13), U(cy + 6)}, {U(x + 23), U(cy - 6)}};
+        g.DrawLines(&tick, t, 3);
     } else {
         G::Pen pen(kText, U(3));
         g.DrawPath(&pen, &p);
@@ -1347,685 +1820,223 @@ static void DrawCheckbox(G::Graphics& g, float x, float cy, bool on) {
 }
 
 static void DrawRadio(G::Graphics& g, float x, float cy, bool on) {
-    float s = 32;
+    const float s = kCtl;
     G::Pen pen(kText, U(3));
     g.DrawEllipse(&pen, U(x + 1.5f), U(cy - s / 2 + 1.5f), U(s - 3), U(s - 3));
     if (on) {
         G::SolidBrush dot(kText);
-        g.FillEllipse(&dot, U(x + 9), U(cy - s / 2 + 9), U(s - 18), U(s - 18));
+        g.FillEllipse(&dot, U(x + 8), U(cy - s / 2 + 8), U(s - 16), U(s - 16));
     }
 }
 
-// narrow = dentro del desplegable (más estrecho: letras e iconos un poco más pequeños).
-static void DrawEntry(G::Graphics& g, const Entry& e, const Slot& sl, bool narrow) {
-    const float x = sl.x, y = sl.y, w = sl.w, h = sl.h;
-    const float cy = y + h / 2;
-    const float labelSz = narrow ? 32.0f : 36.0f, detailSz = narrow ? 22.0f : 24.0f, valueSz = narrow ? 28.0f : 32.0f;
-    if (e.kind == Kind::Info) {
-        if (narrow) TxtWrap(g, e.label, kFontText, 24, kSub, x + 16, y, w - 32, h);
-        else Txt(g, e.label, kFontText, 25, G::FontStyleRegular, kSub, x + 24, y, w - 48, h);
+static void DrawChevron(G::Graphics& g, float cx, float cy, float dir, const G::Color& c) {
+    G::Pen pen(c, U(3));
+    pen.SetLineJoin(G::LineJoinRound);
+    const G::PointF t[3] = {{U(cx - 3 * dir), U(cy - 7)}, {U(cx + 4 * dir), U(cy)}, {U(cx - 3 * dir), U(cy + 7)}};
+    g.DrawLines(&pen, t, 3);
+}
+
+// El icono de una app; mientras no llega, la ventana de siempre.
+static void DrawAppIcon(G::Graphics& g, const Entry& e, float cx, float cy, const G::Color& color) {
+    auto it = g_appIcons.find(e.appIcon);
+    if (it == g_appIcons.end() || !it->second) {
+        DrawIcon(g, e.icon, cx, cy, kIconBox, color);
         return;
     }
-    // Icono
-    if (e.thumb) DrawThumb(g, x + 17, cy);
-    else if (narrow) DrawIcon(g, e.icon, x + 8, y, 50, h, 32);
-    else DrawIcon(g, e.icon, x + 24, y, 54, h, 40);
+    const float s = 44;
+    g.SetInterpolationMode(G::InterpolationModeHighQualityBicubic);
+    g.DrawImage(it->second.get(), G::RectF(U(cx - s / 2), U(cy - s / 2), U(s), U(s)));
+}
 
-    const float lx = x + (narrow ? 70.0f : 108.0f);
-    const float right = x + w - (narrow ? 16.0f : 26.0f);  // borde derecho para textos y controles
+// Foto de un amigo (o su inicial) con el puntito de estado dibujado encima.
+static void DrawPerson(G::Graphics& g, const Entry& e, float cx, float cy) {
+    const float s = 56, x = cx - s / 2;
+    if (!e.image.empty() && CoverFind(e.image)) {
+        DrawCover(g, e.image, x, cy, s);
+    } else {
+        FillU(g, x, cy - s / 2, s, s, kTileBlue);
+        Txt(g, e.initial, kFontText, 28, G::FontStyleBold, kText, x, cy - s / 2, s, s, G::StringAlignmentCenter);
+    }
+    if (e.dot < 0) return;
+    const G::Color dot = e.dot == 0 ? kGreen : e.dot == 1 ? kAmber : e.dot == 2 ? kRed : G::Color(255, 140, 148, 163);
+    const float dx = x + s - 4, dy = cy + s / 2 - 4;
+    G::SolidBrush ring(G::Color(255, kBg.GetR(), kBg.GetG(), kBg.GetB())), fill(dot);
+    g.FillEllipse(&ring, U(dx - 11), U(dy - 11), U(22), U(22));
+    g.FillEllipse(&fill, U(dx - 7.5f), U(dy - 7.5f), U(15), U(15));
+}
 
-    switch (e.kind) {
-        case Kind::Slider: {
-            std::wstring val = e.on ? L"Silenciado" : Percent(e.value);
-            float vw = MeasureU(g, val, kFontLight, valueSz, G::FontStyleRegular) + 6;
-            Txt(g, e.label, kFontLight, labelSz, G::FontStyleRegular, kText, lx, cy - 46, right - lx - vw - 12, 56);
-            Txt(g, val, kFontLight, valueSz, G::FontStyleRegular, e.on ? kAmber : kText, right - vw, cy - 46, vw, 56,
-                G::StringAlignmentFar);
-            float tx = lx, tw = right - lx - 6, ty = cy + 26;
-            FillRoundU(g, tx, ty - 3, tw, 6, 3, kTrack);
-            float v = std::max(0.0f, std::min(1.0f, e.value));
-            if (v > 0.001f) FillRoundU(g, tx, ty - 3, tw * v, 6, 3, e.on ? kSub : kText);
-            G::SolidBrush knob(e.on ? kSub : kText);
-            g.FillEllipse(&knob, U(tx + tw * v - 11), U(ty - 11), U(22), U(22));
-            break;
+// Una opción, igual en las dos columnas y en las pantallas de más adentro.
+static void DrawEntry(G::Graphics& g, const Entry& e, const Slot& sl) {
+    const float x = sl.x, y = sl.y, w = sl.w, h = sl.h;
+    const float cy = y + h / 2;
+    if (e.sep) FillU(g, x + 14, y + h + 10, w - 27, 2, kSep);
+    const float right = RightEdge(x, w);
+    if (e.kind == Kind::Info) {
+        const float ix = IconCx(x) - 21;
+        TxtWrap(g, e.label, kFontText, 23, kSub, ix, y, right - ix, h);
+        return;
+    }
+    const TypeSizes& t = Type();
+    const RowPlan p = PlanRow(e, x, w);
+    const G::Color color = e.dim ? kDim : (e.lit ? kGreen : kText);
+    const float icx = IconCx(x);
+    if (e.thumb) DrawThumb(g, icx, cy);
+    else if (e.tile) DrawMusicTile(g, icx, cy);
+    else if (!e.appIcon.empty()) DrawAppIcon(g, e, icx, cy, color);
+    else if (!e.initial.empty()) DrawPerson(g, e, icx, cy);
+    else if (e.cover) DrawCover(g, e.image, icx - 28, cy, 56);
+    else DrawIcon(g, e.icon, icx, cy, kIconBox, color);
+
+    const float lx = TextX(x);
+    const float ctl = (e.kind == Kind::Toggle || e.kind == Kind::Radio) ? kCtlSpace : 0.0f;
+    const bool choice = e.kind == Kind::Choice;
+    const bool two = !p.line2.empty() || choice;
+    const float base = e.kind == Kind::Slider ? cy - 5 : (two ? cy - 1 : cy + t.capLabel / 2 - 1);
+    const float second = cy + 28;
+    float side = 0;
+    if (p.side) side = PathText(g, e.detail, kFontLight, t.small, color, right, cy + t.capSmall / 2, 96, true) + 14;
+    float marks = 0;  // micrófono apagado / sin sonido, a la derecha del nombre
+    for (int bit : {2, 1}) {
+        if (!(e.badges & bit)) continue;
+        const float bx = right - marks - 14, by = base - t.capLabel / 2;
+        DrawIcon(g, bit == 1 ? L"\uE720" : L"\uE74F", bx, by, 28, kAmber);
+        if (bit == 1) {
+            G::Pen slash(kAmber, U(2.5f));
+            g.DrawLine(&slash, U(bx - 11), U(by - 11), U(bx + 11), U(by + 11));
         }
-        case Kind::Toggle:
-        case Kind::Radio: {
-            float textW = right - lx - 32 - 18;
-            if (!e.detail.empty()) {
-                Txt(g, e.label, kFontLight, labelSz, G::FontStyleRegular, kText, lx, cy - 44, textW, 54);
-                Txt(g, e.detail, kFontText, detailSz, G::FontStyleRegular, kSub, lx, cy + 2, textW, 40);
-            } else {
-                Txt(g, e.label, kFontLight, labelSz, G::FontStyleRegular, kText, lx, y, textW, h);
-            }
-            if (e.kind == Kind::Toggle) DrawCheckbox(g, right - 32, cy, e.on);
-            else DrawRadio(g, right - 32, cy, e.on);
-            break;
-        }
-        case Kind::Choice: {
-            float vw = MeasureU(g, e.detail, kFontLight, valueSz, G::FontStyleRegular) + 6;
-            const float aw = 24;  // flechitas
-            if (narrow) {  // en dos líneas: nombre arriba, "‹ valor ›" abajo
-                Txt(g, e.label, kFontLight, labelSz, G::FontStyleRegular, kText, lx, cy - 44, right - lx, 54);
-                Txt(g, L"\uE76B", g_iconFont, 16, G::FontStyleRegular, kSub, lx - 4, cy + 2, aw, 40,
-                    G::StringAlignmentCenter);
-                Txt(g, e.detail, kFontLight, valueSz, G::FontStyleRegular, kText, lx + aw, cy + 2, vw, 40,
-                    G::StringAlignmentCenter);
-                Txt(g, L"\uE76C", g_iconFont, 16, G::FontStyleRegular, kSub, lx + aw + vw, cy + 2, aw, 40,
-                    G::StringAlignmentCenter);
-            } else {
-                Txt(g, e.label, kFontLight, labelSz, G::FontStyleRegular, kText, lx, y, right - lx - vw - 2 * aw - 24, h);
-                Txt(g, L"\uE76B", g_iconFont, 18, G::FontStyleRegular, kSub, right - vw - 2 * aw, y, aw, h,
-                    G::StringAlignmentCenter);
-                Txt(g, e.detail, kFontLight, valueSz, G::FontStyleRegular, kText, right - vw - aw, y, vw, h,
-                    G::StringAlignmentCenter);
-                Txt(g, L"\uE76C", g_iconFont, 18, G::FontStyleRegular, kSub, right - aw, y, aw, h,
-                    G::StringAlignmentCenter);
-            }
-            break;
-        }
-        case Kind::Submenu:
-        case Kind::Action:
-        default: {
-            float textW = right - lx;
-            if (!e.detail.empty()) {
-                Txt(g, e.label, kFontLight, labelSz, G::FontStyleRegular, kText, lx, cy - 44, textW, 54);
-                Txt(g, e.detail, kFontText, detailSz, G::FontStyleRegular, kSub, lx, cy + 2, textW, 40);
-            } else {
-                Txt(g, e.label, kFontLight, labelSz, G::FontStyleRegular, kText, lx, y, textW, h);
-            }
-            break;
-        }
+        marks += 34;
+    }
+    PathText(g, p.line1, kFontLight, t.label, color, lx, base, right - lx - ctl - side - marks);
+
+    if (e.kind == Kind::Slider) {
+        const std::wstring val = e.on ? L"Silenciado" : (e.valueText.empty() ? Percent(e.value) : e.valueText);
+        const float ty = cy + 22;
+        const float vw = InkW(e.on ? val : std::wstring(e.valueText.empty() ? L"100" : L"200 %"), kFontLight, t.small);
+        PathText(g, val, kFontLight, t.small, e.on ? kAmber : color, right, ty + t.capSmall / 2, 200, true);
+        const float tx = lx + 2, tw = right - vw - 18 - tx;
+        FillRoundU(g, tx, ty - 2.5f, tw, 5, 2.5f, kTrack);
+        const float v = std::max(0.0f, std::min(1.0f, e.value));
+        if (v > 0.001f) FillRoundU(g, tx, ty - 2.5f, tw * v, 5, 2.5f, e.on ? kSub : kText);
+        G::SolidBrush knob(e.on ? kSub : kText);
+        g.FillEllipse(&knob, U(tx + tw * v - 9), U(ty - 9), U(18), U(18));
+    } else if (choice) {
+        const float scy = second - t.capSmall / 2;
+        DrawChevron(g, lx + 5, scy, -1, kSub);
+        const float vw = PathText(g, e.detail, kFontLight, t.small, color, lx + 24, second, right - lx - 48);
+        DrawChevron(g, lx + 24 + vw + 17, scy, 1, kSub);
+    } else {
+        if (two) PathText(g, p.line2, kFontLight, t.small, kSub, lx, second, right - lx - ctl);
+        if (e.kind == Kind::Toggle) DrawCheckbox(g, right - kCtl - 6, cy, e.on);
+        else if (e.kind == Kind::Radio) DrawRadio(g, right - kCtl - 6, cy, e.on);
     }
 }
+
 
 // ===========================================================================
 // Dibujo: pie (usuario, mando, batería, hora) y botones
 // ===========================================================================
 static void DrawAvatar(G::Graphics& g, float x, float cy, float s) {
-    G::GraphicsPath circle;
-    circle.AddEllipse(U(x), U(cy - s / 2), U(s), U(s));
     if (g_avatar) {
-        G::Region old;
-        g.GetClip(&old);
-        g.SetClip(&circle, G::CombineModeIntersect);
         g.SetInterpolationMode(G::InterpolationModeHighQualityBicubic);
         g.DrawImage(g_avatar.get(), G::RectF(U(x), U(cy - s / 2), U(s), U(s)));
-        g.SetClip(&old);
         return;
     }
-    G::SolidBrush b(kAvatarBg);
-    g.FillPath(&b, &circle);
+    FillU(g, x, cy - s / 2, s, s, kAvatarBg);
     std::wstring initial = g_userName.empty() ? L"?" : g_userName.substr(0, 1);
     CharUpperBuffW(&initial[0], 1);
-    Txt(g, initial, kFontText, 24, G::FontStyleBold, kText, x, cy - s / 2, s, s, G::StringAlignmentCenter);
+    Txt(g, initial, kFontText, 26, G::FontStyleBold, kText, x, cy - s / 2, s, s, G::StringAlignmentCenter);
 }
 
-// Pila estilo PS4: tres rayitas.
-static float DrawBatteryIcon(G::Graphics& g, float right, float cy) {
+// Pila como la de la PS4: el borne a la izquierda y tres rayas que se llenan desde la derecha.
+static void DrawBatteryIcon(G::Graphics& g, float cy) {
     int pct = 0;
     bool charging = false, full = false;
-    if (!input::Battery(pct, charging, full)) return right;
-    int bars = full || pct > 66 ? 3 : (pct > 33 ? 2 : (pct > 10 ? 1 : 0));
-    G::Color col = charging || full ? kGreen : (bars == 0 ? kRed : kText);
-    float bw = 36, bh = 18, x = right - bw - 4;
-    G::Pen pen(col, U(2.2f));
-    g.DrawRectangle(&pen, U(x), U(cy - bh / 2), U(bw), U(bh));
-    G::SolidBrush b(col);
-    g.FillRectangle(&b, U(x + bw), U(cy - 4), U(4), U(8));
-    for (int i = 0; i < bars; ++i) g.FillRectangle(&b, U(x + 4 + i * 10.5f), U(cy - bh / 2 + 4), U(8.5f), U(bh - 8));
-    return x - 14;
+    if (!input::Battery(pct, charging, full)) return;
+    const int bars = full || pct > 66 ? 3 : (pct > 33 ? 2 : 1);
+    const bool low = !full && !charging && pct <= 10;
+    const G::Color col = charging || full ? kGreen : (low ? kRed : kText);
+    const float x = 475.0f, w = 40.0f, h = 26.0f, y = cy - h / 2;
+    G::Pen pen(col, U(2.3f));
+    g.DrawRectangle(&pen, U(x + 1.5f), U(y + 1.5f), U(w - 3), U(h - 3));
+    FillU(g, x - 4, cy - 5, 4, 10, col);
+    const float bw = (w - 12 - 6) / 3;  // dentro: 3 de trazo y 3 de hueco a cada lado
+    for (int i = 0; i < bars; ++i) FillU(g, x + w - 6 - bw - i * (bw + 3), y + 6, bw, h - 12, col);
 }
 
-static void DrawFooter(G::Graphics& g) {
-    const float line = FooterLineU();
-    G::SolidBrush lb(kLine);
-    g.FillRectangle(&lb, U(21), U(line), U(991), U(2));
-    const float cy = g_Hu - 64;
-
-    DrawAvatar(g, 46, cy, 46);
-    Txt(g, g_userName, kFontText, 27, G::FontStyleRegular, kText, 108, cy - 24, 420, 48);
-
+static std::wstring ClockText() {
     SYSTEMTIME t;
     GetLocalTime(&t);
     wchar_t clock[16];
     swprintf(clock, 16, L"%02d:%02d", t.wHour, t.wMinute);
-    float cw = MeasureU(g, clock, kFontText, 27, G::FontStyleRegular) + 6;
-    Txt(g, clock, kFontText, 27, G::FontStyleRegular, kText, 1012 - cw, cy - 24, cw, 48, G::StringAlignmentFar);
-
-    float x = 1012 - cw - 22;
-    x = DrawBatteryIcon(g, x, cy);
-    if (input::AnyConnected()) {
-        Txt(g, L"\uE7FC", g_iconFont, 30, G::FontStyleRegular, kText, x - 40, cy - 24, 40, 48,
-            G::StringAlignmentCenter);
-        x -= 52;
-    } else {
-        std::wstring s = L"Sin mando";
-        float sw = MeasureU(g, s, kFontText, 24, G::FontStyleRegular) + 6;
-        Txt(g, s, kFontText, 24, G::FontStyleRegular, kSub, x - sw, cy - 24, sw, 48, G::StringAlignmentFar);
-        x -= sw + 12;
-    }
-    if (blocker::Enabled())
-        Txt(g, L"\uE72E", g_iconFont, 24, G::FontStyleRegular, kSub, x - 34, cy - 24, 34, 48,
-            G::StringAlignmentCenter);
+    return clock;
+}
+static const float kClockEm = 25.0f;
+// Borde izquierdo de lo que hay a la derecha del pie (reloj y candado).
+static float FooterRightU() {
+    float x = 969.0f - InkW(ClockText(), kFontLight, kClockEm);
+    if (blocker::Enabled()) x -= 34.0f;
+    return x;
 }
 
-// Botones que valen aquí, alineados a la derecha encima del pie.
-static void DrawHints(G::Graphics& g, Screen& s) {
-    std::vector<std::pair<std::wstring, std::wstring>> hints;
-    bool root = g_stack.size() == 1;
-    if (s.main && s.focus == 0) {
-        if (HasSelectable(s.fly)) hints.push_back({L"\u2715", L"Entrar"});
-        hints.push_back({L"\u25CB", L"Cerrar"});
+static void DrawFooter(G::Graphics& g) {
+    FillU(g, 0, FooterLineU(), 969, 2, kFootLine);
+    const float cy = g_Hu - 79;  // 1001 a 1080
+    const TypeSizes& t = Type();
+
+    DrawAvatar(g, 96, cy, 48);
+    PathText(g, g_userName, kFontLight, t.name, kText, 154, cy + t.capName / 2, 420 - 154 - 6);
+
+    if (input::AnyConnected()) {
+        PadShape(g, kText, U(445), U(cy + 0.75f), U(28), U(18.5f), U(2.3f));
+        DrawBatteryIcon(g, cy);
     } else {
-        auto& list = ActiveList(s);
-        int sel = ActiveSel(s);
-        const Entry* cur = (sel >= 0 && sel < static_cast<int>(list.size()) && Selectable(list[sel])) ? &list[sel] : nullptr;
-        if (cur) {
-            if (cur->kind == Kind::Slider) {
-                hints.push_back({L"\u25C0\u25B6", L"Ajustar"});
-                hints.push_back({L"\u2715", cur->on ? L"Activar" : L"Silenciar"});
-            } else if (cur->kind == Kind::Choice) {
-                hints.push_back({L"\u25C0\u25B6", L"Cambiar"});
-            } else {
-                hints.push_back({L"\u2715", L"Elegir"});
-            }
-            if (cur->square) hints.push_back({L"\u25A1", cur->squareText});
-        }
-        hints.push_back({L"\u25CB", root && !s.main ? L"Cerrar" : L"Atrás"});
+        PathText(g, L"Sin mando", kFontLight, 23, kSub, 431, cy + 8);
     }
 
-    const float size = 24, cy = FooterLineU() - 40;
+    const std::wstring clock = ClockText();
+    const float cw = PathText(g, clock, kFontLight, kClockEm, kText, 969, cy + 9, 200, true);
+    if (blocker::Enabled()) DrawIcon(g, L"\uE72E", 969 - cw - 22, cy, 22, kSub);
+}
+
+// Botones: en el pie, entre x 540 y el reloj; si no caben, justo encima de la raya.
+// (En el menú principal no se ponen.)
+static void DrawHintList(G::Graphics& g, const std::vector<std::pair<std::wstring, std::wstring>>& hints) {
+    if (hints.empty()) return;
+    const float size = 22;
     float total = 0;
     std::vector<std::pair<float, float>> widths;
     for (const auto& h : hints) {
-        float sw = MeasureU(g, h.first, kFontSym, size, G::FontStyleRegular);
+        float sw = h.first.size() == 1 && IsButton(h.first[0]) ? size * 0.9f
+                                                               : MeasureU(g, h.first, kFontSym, size, G::FontStyleRegular);
         float ww = MeasureU(g, h.second, kFontText, size, G::FontStyleRegular);
         widths.push_back({sw, ww});
-        total += sw + 2 + ww + 26;
+        total += sw + 7 + ww + 14;
     }
-    float x = 1012 - total + 26;
+    total -= 14;
+    float right = FooterRightU() - 22, cy = g_Hu - 79;
+    if (total > right - 540) {
+        right = 969;
+        cy = FooterLineU() - 19;
+    }
+    float x = right - total;
     for (size_t i = 0; i < hints.size(); ++i) {
-        Txt(g, hints[i].first, kFontSym, size, G::FontStyleRegular, kText, x, cy - 20, widths[i].first + 4, 40);
-        x += widths[i].first + 2;
-        Txt(g, hints[i].second, kFontText, size, G::FontStyleRegular, kSub, x, cy - 20, widths[i].second + 6, 40);
-        x += widths[i].second + 26;
+        if (hints[i].first.size() == 1 && IsButton(hints[i].first[0]))
+            DrawButtonSymbol(g, hints[i].first[0], x + widths[i].first / 2, cy + 1, size * 0.7f, kText);
+        else
+            Txt(g, hints[i].first, kFontSym, size, G::FontStyleRegular, kText, x, cy - 18, widths[i].first + 4, 36);
+        x += widths[i].first + 7;
+        Txt(g, hints[i].second, kFontText, size, G::FontStyleRegular, kSub, x, cy - 18, widths[i].second + 6, 36);
+        x += widths[i].second + 14;
     }
 }
 
-// ===========================================================================
-// Dibujo del panel completo (sin el marco de selección)
-//   g_base:  todo menos el desplegable (sirve para animarlo)
-//   g_cache: todo
-// ===========================================================================
-static std::vector<uint32_t> g_base;
+#include "app_player.inc"
 
-static void Setup(G::Graphics& g) {
-    g.SetSmoothingMode(G::SmoothingModeAntiAlias);
-    g.SetPixelOffsetMode(G::PixelOffsetModeHalf);
-    g.SetTextRenderingHint(G::TextRenderingHintAntiAliasGridFit);
-}
+#include "app_preload.inc"
 
-// Caja del desplegable con su flechita apuntando a la opción de la izquierda.
-static void DrawFlyout(G::Graphics& g, Screen& s) {
-    if (g_flyBox.h <= 0) return;
-    const float x = g_flyBox.x, y = g_flyBox.y, w = g_flyBox.w, h = g_flyBox.h, py = g_flyPointY;
-    G::GraphicsPath box;
-    RoundPath(box, U(x), U(y), U(w), U(h), U(12));
-    G::SolidBrush fill(kFlyBg);
-    g.FillPath(&fill, &box);
-    G::Pen border(kFlyLine, U(2));
-    g.DrawPath(&border, &box);
-    // Flechita
-    G::PointF tri[3] = {G::PointF(U(x + 1.5f), U(py - 15)), G::PointF(U(x - 14), U(py)), G::PointF(U(x + 1.5f), U(py + 15))};
-    g.FillPolygon(&fill, tri, 3);
-    g.DrawLine(&border, tri[0], tri[1]);
-    g.DrawLine(&border, tri[1], tri[2]);
-    G::Pen cover(kFlyBg, U(3));
-    g.DrawLine(&cover, G::PointF(U(x + 1), U(py - 13)), G::PointF(U(x + 1), U(py + 13)));
+#include "app_scene.inc"
 
-    G::Region old;
-    g.GetClip(&old);
-    g.SetClip(G::RectF(U(x + 2), U(y + 2), U(w - 4), U(h - 4)));
-    for (size_t i = 0; i < s.fly.size() && i < g_fslots.size(); ++i) {
-        const Slot& sl = g_fslots[i];
-        if (sl.y + sl.h < y || sl.y > y + h) continue;
-        DrawEntry(g, s.fly[i], sl, true);
-    }
-    g.SetClip(&old);
-    if (g_fMoreAbove)
-        Txt(g, L"\uE70E", g_iconFont, 18, G::FontStyleRegular, kSub, x + w / 2 - 20, y + 2, 40, 16, G::StringAlignmentCenter);
-    if (g_fMoreBelow)
-        Txt(g, L"\uE70D", g_iconFont, 18, G::FontStyleRegular, kSub, x + w / 2 - 20, y + h - 18, 40, 16,
-            G::StringAlignmentCenter);
-}
-
-static void RenderContent() {
-    if (g_stack.empty() || g_w <= 0 || g_h <= 0) return;
-    const size_t px = static_cast<size_t>(g_w) * g_h;
-    if (g_cache.size() != px) g_cache.assign(px, 0);
-    if (g_base.size() != px) g_base.assign(px, 0);
-    Screen& s = g_stack.back();
-    {
-        G::Bitmap bmp(g_w, g_h, g_w * 4, PixelFormat32bppPARGB, reinterpret_cast<BYTE*>(g_base.data()));
-        G::Graphics g(&bmp);
-        Setup(g);
-        g.Clear(G::Color(0, 0, 0, 0));
-
-        // Fondo azul, borde oscuro y sombra suave hacia el juego
-        G::SolidBrush bg(kBg);
-        g.FillRectangle(&bg, 0.0f, 0.0f, U(kPanelU), static_cast<float>(g_h));
-        G::SolidBrush edge(kEdge);
-        g.FillRectangle(&edge, U(kPanelU - 3), 0.0f, U(3), static_cast<float>(g_h));
-        // El degradado es un poco más largo que la zona pintada y "en espejo":
-        // así el último píxel no vuelve a empezar oscuro (eso hacía una línea).
-        G::LinearGradientBrush shadow(G::PointF(U(kPanelU) - 1, 0), G::PointF(U(kPanelU + kShadowU) + 2, 0),
-                                      G::Color(120, 0, 0, 0), G::Color(0, 0, 0, 0));
-        shadow.SetWrapMode(G::WrapModeTileFlipXY);
-        g.FillRectangle(&shadow, U(kPanelU), 0.0f, U(kShadowU), static_cast<float>(g_h));
-
-        float before = s.scroll, fbefore = s.fscroll;
-        Layout(s);
-        if (std::fabs(before - s.scroll) > 0.5f || std::fabs(fbefore - s.fscroll) > 0.5f) g_snapSel = true;
-
-        // Título (y de dónde vienes, si estás más adentro)
-        Txt(g, s.title, kFontLight, 54, G::FontStyleRegular, kText, 52, 28, 640, 74);
-        if (g_stack.size() > 2) {
-            std::wstring crumb;
-            for (size_t i = 0; i + 1 < g_stack.size(); ++i) crumb += (i ? L"  ›  " : L"") + g_stack[i].title;
-            Txt(g, crumb, kFontText, 23, G::FontStyleRegular, kSub, 640, 28, 372, 74, G::StringAlignmentFar);
-        }
-        G::SolidBrush lb(kLine);
-        g.FillRectangle(&lb, U(21), U(106), U(991), U(2));
-
-        // Opciones
-        G::Region old;
-        g.GetClip(&old);
-        g.SetClip(G::RectF(0, U(kListTopU - 6), U(kPanelU), U(ListBottomU() - kListTopU + 12)));
-        if (s.main && s.focus == 1 && s.sel >= 0 && s.sel < static_cast<int>(g_slots.size())) {
-            const Slot& sl = g_slots[s.sel];  // la opción cuyo desplegable estás usando
-            FillRoundU(g, sl.x, sl.y, sl.w, sl.h, 9, kHeld);
-        }
-        for (size_t i = 0; i < s.entries.size() && i < g_slots.size(); ++i) {
-            const Slot& sl = g_slots[i];
-            if (sl.y + sl.h < kListTopU - 8 || sl.y > ListBottomU() + 8) continue;
-            DrawEntry(g, s.entries[i], sl, false);
-        }
-        g.SetClip(&old);
-        float arrowX = s.main ? kLeftX + kLeftW / 2 : kPanelU / 2;
-        if (g_moreAbove)
-            Txt(g, L"\uE70E", g_iconFont, 20, G::FontStyleRegular, kSub, arrowX - 20, kListTopU - 20, 40, 18,
-                G::StringAlignmentCenter);
-        if (g_moreBelow)
-            Txt(g, L"\uE70D", g_iconFont, 20, G::FontStyleRegular, kSub, arrowX - 20, ListBottomU() + 4, 40, 18,
-                G::StringAlignmentCenter);
-
-        // Aviso temporal o botones
-        if (!g_toast.empty() && GetTickCount64() < g_toastUntil) {
-            float ty = ListBottomU() + 26, th = FooterLineU() - 20 - ty;
-            G::GraphicsPath p;
-            RoundPath(p, U(46), U(ty), U(969), U(th), U(10));
-            G::SolidBrush tb(kToastBg);
-            g.FillPath(&tb, &p);
-            G::Pen tp(kToastLine, U(2));
-            g.DrawPath(&tp, &p);
-            Txt(g, g_toast, kFontText, 27, G::FontStyleRegular, kText, 74, ty, 913, th);
-        } else {
-            DrawHints(g, s);
-        }
-        DrawFooter(g);
-        G::Status st = g.GetLastStatus();
-        if (st != G::Ok) Logf(L"Aviso: GDI+ devolvio el estado %d al dibujar", static_cast<int>(st));
-    }
-    memcpy(g_cache.data(), g_base.data(), px * 4);
-    if (s.main) {
-        G::Bitmap bmp(g_w, g_h, g_w * 4, PixelFormat32bppPARGB, reinterpret_cast<BYTE*>(g_cache.data()));
-        G::Graphics g(&bmp);
-        Setup(g);
-        DrawFlyout(g, s);
-    }
-}
-
-// Zona del desplegable en píxeles (con la flechita), para animarlo.
-static RECT FlyRectPx() {
-    RECT r = {0, 0, 0, 0};
-    if (g_flyBox.h <= 0) return r;
-    r.left = std::max(0, static_cast<int>(U(g_flyBox.x - 18)));
-    r.top = std::max(0, static_cast<int>(U(g_flyBox.y - 2)));
-    r.right = std::min(g_w, static_cast<int>(std::ceil(U(g_flyBox.x + g_flyBox.w + 3))));
-    r.bottom = std::min(g_h, static_cast<int>(std::ceil(U(g_flyBox.y + g_flyBox.h + 3))));
-    return r;
-}
-
-// ===========================================================================
-// Marco de selección (se dibuja aparte para poder animarlo barato)
-// ===========================================================================
-static G::RectF SelTargetPx() {
-    if (g_stack.empty()) return G::RectF(0, 0, 0, 0);
-    Screen& s = g_stack.back();
-    bool fly = s.main && s.focus == 1;
-    const auto& list = fly ? s.fly : s.entries;
-    const auto& slots = fly ? g_fslots : g_slots;
-    int sel = fly ? s.fsel : s.sel;
-    if (sel < 0 || sel >= static_cast<int>(slots.size()) || sel >= static_cast<int>(list.size()) ||
-        !Selectable(list[sel]))
-        return G::RectF(0, 0, 0, 0);
-    const Slot& sl = slots[sel];
-    return G::RectF(U(sl.x), U(sl.y), U(sl.w), U(sl.h));
-}
-
-static G::RectF CurrentSel(ULONGLONG now) {
-    if (!g_selAt) return g_selTo;
-    float t = static_cast<float>(now - g_selAt) / kSelMs;
-    if (t >= 1) {
-        g_selAt = 0;
-        return g_selTo;
-    }
-    float e = EaseOut(t);
-    return G::RectF(g_selFrom.X + (g_selTo.X - g_selFrom.X) * e, g_selFrom.Y + (g_selTo.Y - g_selFrom.Y) * e,
-                    g_selFrom.Width + (g_selTo.Width - g_selFrom.Width) * e,
-                    g_selFrom.Height + (g_selTo.Height - g_selFrom.Height) * e);
-}
-
-static void UpdateSelTarget(bool snap, ULONGLONG now) {
-    G::RectF t = SelTargetPx();
-    if (snap || !g_selHave || g_selTo.Width <= 0 || t.Width <= 0) {
-        g_selFrom = g_selTo = t;
-        g_selAt = 0;
-        g_selHave = true;
-        return;
-    }
-    if (t.Equals(g_selTo)) return;
-    g_selFrom = CurrentSel(now);
-    g_selTo = t;
-    g_selAt = now;
-}
-
-static RECT OutlineBounds(const G::RectF& r) {
-    RECT rc = {0, 0, 0, 0};
-    if (r.Width <= 0) return rc;
-    float m = U(11) + 3;
-    rc.left = std::max(0, static_cast<int>(std::floor(r.X - m)));
-    rc.top = std::max(0, static_cast<int>(std::floor(r.Y - m)));
-    rc.right = std::min(g_w, static_cast<int>(std::ceil(r.X + r.Width + m)));
-    rc.bottom = std::min(g_h, static_cast<int>(std::ceil(r.Y + r.Height + m)));
-    return rc;
-}
-
-// Marco blanco con brillo que "respira"; alphaMul sirve para la transición.
-static RECT DrawOutline(G::Graphics& g, G::RectF r, float alphaMul, ULONGLONG now) {
-    RECT bounds = OutlineBounds(r);
-    if (r.Width <= 0 || alphaMul <= 0.01f) return bounds;
-    float pulse = 0.5f + 0.5f * std::sin(6.2831853f * static_cast<float>((now - g_pulseT0) % kPulseMs) / kPulseMs);
-    if (g_popAt && now - g_popAt < kPopMs) {
-        float p = static_cast<float>(now - g_popAt) / kPopMs;
-        float sh = 0.035f * std::sin(3.1415926f * p);
-        r.Inflate(-r.Width * sh / 2, -r.Height * sh / 2);
-    }
-    const float radius = U(9);
-    const int glowAlpha[3] = {64, 30, 12};
-    for (int i = 3; i >= 1; --i) {
-        G::RectF gr = r;
-        gr.Inflate(U(2.6f * i), U(2.6f * i));
-        G::GraphicsPath p;
-        RoundPath(p, gr.X, gr.Y, gr.Width, gr.Height, radius + U(2.6f * i));
-        int a = static_cast<int>(glowAlpha[i - 1] * (0.45f + 0.55f * pulse) * alphaMul);
-        G::Pen pen(G::Color(static_cast<BYTE>(std::min(255, a)), 225, 235, 255), U(2.6f));
-        g.DrawPath(&pen, &p);
-    }
-    float sw = U(4.5f);
-    G::RectF sr = r;
-    sr.Inflate(-sw / 2, -sw / 2);
-    G::GraphicsPath p;
-    RoundPath(p, sr.X, sr.Y, sr.Width, sr.Height, radius - sw / 2);
-    int a = static_cast<int>(255 * (0.84f + 0.16f * pulse) * alphaMul);
-    G::Pen pen(G::Color(static_cast<BYTE>(std::min(255, a)), 255, 255, 255), sw);
-    g.DrawPath(&pen, &p);
-    return bounds;
-}
-
-// ===========================================================================
-// Superficie, composición y ventana del panel
-// ===========================================================================
-static void EnsureSurface(int w, int h) {
-    if (g_memDC && w == g_w && h == g_h) return;
-    if (g_memDC) {
-        SelectObject(g_memDC, g_oldBmp);
-        DeleteObject(g_dib);
-        DeleteDC(g_memDC);
-        g_memDC = nullptr;
-    }
-    BITMAPINFO bi = {};
-    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
-    bi.bmiHeader.biWidth = w;
-    bi.bmiHeader.biHeight = -h;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
-    g_memDC = CreateCompatibleDC(nullptr);
-    void* bits = nullptr;
-    g_dib = CreateDIBSection(g_memDC, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (!g_dib) Logf(L"ERROR: no se pudo crear la imagen del panel (%dx%d)", w, h);
-    g_bits = static_cast<uint32_t*>(bits);
-    g_oldBmp = SelectObject(g_memDC, g_dib);
-    g_w = w;
-    g_h = h;
-    g_cache.assign(static_cast<size_t>(w) * h, 0);
-    g_prev.clear();
-    g_outlineRc = RECT{0, 0, 0, 0};
-}
-
-static void ReleaseSurface() {
-    if (!g_memDC) return;
-    SelectObject(g_memDC, g_oldBmp);
-    DeleteObject(g_dib);
-    DeleteDC(g_memDC);
-    g_memDC = nullptr;
-    g_bits = nullptr;
-}
-
-static int g_presentFailures = 0;
-
-static void Present(BYTE alpha, int offsetX) {
-    if (!g_memDC || !g_overlay) return;
-    BLENDFUNCTION bf = {AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA};
-    POINT dst = {g_monitor.left + offsetX, g_monitor.top};
-    SIZE size = {g_w, g_h};
-    POINT src = {0, 0};
-    if (!UpdateLayeredWindow(g_overlay, nullptr, &dst, &size, g_memDC, &src, 0, &bf, ULW_ALPHA)) {
-        if (g_presentFailures++ < 5)
-            Logf(L"ERROR: Windows no dejo dibujar el panel (error %lu)", GetLastError());
-    }
-}
-
-// Solo actualiza un trozo (el marco): mucho más barato que todo el panel.
-static void PresentDirty(const RECT& r) {
-    if (!g_memDC || !g_overlay) return;
-    if (r.right <= r.left || r.bottom <= r.top) return;
-    BLENDFUNCTION bf = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-    SIZE size = {g_w, g_h};
-    POINT src = {0, 0};
-    UPDATELAYEREDWINDOWINFO info = {};
-    info.cbSize = sizeof(info);
-    info.hdcSrc = g_memDC;
-    info.pptSrc = &src;
-    info.psize = &size;
-    info.pblend = &bf;
-    info.dwFlags = ULW_ALPHA;
-    info.prcDirty = &r;
-    if (!UpdateLayeredWindowIndirect(g_overlay, &info)) Present(255, 0);
-}
-
-static inline uint32_t Mix(uint32_t a, uint32_t b, uint32_t t);
-
-// Un trozo del panel que aparece deslizándose desde la izquierda (opciones al abrir,
-// el desplegable al cambiar de opción).
-struct Band {
-    RECT rc;
-    ULONGLONG start, dur;
-    float dxU;
-    bool fly;  // es el desplegable (si sale otro, el anterior se quita)
-};
-static std::vector<Band> g_bands;
-static ULONGLONG g_outlineFrom = 0, g_outlineDur = 0;  // el marco aparece poco a poco al abrir
-
-static bool BandsActive(ULONGLONG now) {
-    for (const auto& b : g_bands)
-        if (now < b.start + b.dur) return true;
-    return false;
-}
-
-static void AddBand(RECT rc, ULONGLONG start, ULONGLONG dur, float dxU, bool fly = false) {
-    if (fly)
-        g_bands.erase(std::remove_if(g_bands.begin(), g_bands.end(), [](const Band& b) { return b.fly; }),
-                      g_bands.end());
-    rc.left = std::max(0L, rc.left);
-    rc.top = std::max(0L, rc.top);
-    rc.right = std::min(static_cast<LONG>(g_w), rc.right);
-    rc.bottom = std::min(static_cast<LONG>(g_h), rc.bottom);
-    if (rc.right <= rc.left || rc.bottom <= rc.top) return;
-    g_bands.push_back(Band{rc, start, dur, dxU, fly});
-}
-
-static RECT SlotRectPx(const Slot& sl, float padU) {
-    RECT r;
-    r.left = static_cast<LONG>(std::floor(U(sl.x - padU)));
-    r.top = static_cast<LONG>(std::floor(U(sl.y - padU)));
-    r.right = static_cast<LONG>(std::ceil(U(sl.x + sl.w + padU)));
-    r.bottom = static_cast<LONG>(std::ceil(U(sl.y + sl.h + padU)));
-    return r;
-}
-
-static void ApplyBands(ULONGLONG now) {
-    if (g_base.size() != g_cache.size()) return;
-    for (const auto& b : g_bands) {
-        float p = now <= b.start ? 0.0f : std::min(1.0f, static_cast<float>(now - b.start) / b.dur);
-        if (p >= 1) continue;
-        float e = EaseOut(p);
-        uint32_t a = static_cast<uint32_t>(e * 256);
-        int dx = static_cast<int>(std::lround((1 - e) * U(b.dxU)));  // empieza más a la izquierda
-        for (int y = b.rc.top; y < b.rc.bottom; ++y) {
-            const uint32_t* base = g_base.data() + static_cast<size_t>(y) * g_w;
-            const uint32_t* full = g_cache.data() + static_cast<size_t>(y) * g_w;
-            uint32_t* out = g_bits + static_cast<size_t>(y) * g_w;
-            for (int x = b.rc.left; x < b.rc.right; ++x) {
-                int xs = x + dx;
-                uint32_t c = xs < b.rc.right ? full[xs] : base[x];
-                out[x] = Mix(base[x], c, a);
-            }
-        }
-    }
-}
-
-static float OutlineAlpha(ULONGLONG now) {
-    if (!g_outlineDur) return 1.0f;
-    if (now <= g_outlineFrom) return 0.0f;
-    float t = static_cast<float>(now - g_outlineFrom) / g_outlineDur;
-    if (t >= 1) {
-        g_outlineDur = 0;
-        return 1.0f;
-    }
-    return EaseOut(t);
-}
-
-// Monta la imagen completa. shiftPx > 0 = todo el panel corrido a la izquierda
-// (para que entre y salga deslizándose sin mover la ventana).
-static void ComposeFull(ULONGLONG now, int shiftPx = 0) {
-    if (!g_bits || g_cache.empty()) return;
-    memcpy(g_bits, g_cache.data(), g_cache.size() * 4);
-    ApplyBands(now);
-    {
-        G::Bitmap bmp(g_w, g_h, g_w * 4, PixelFormat32bppPARGB, reinterpret_cast<BYTE*>(g_bits));
-        G::Graphics g(&bmp);
-        g.SetSmoothingMode(G::SmoothingModeAntiAlias);
-        g.SetPixelOffsetMode(G::PixelOffsetModeHalf);
-        g_outlineRc = DrawOutline(g, CurrentSel(now), OutlineAlpha(now), now);
-    }
-    if (shiftPx > 0) {
-        shiftPx = std::min(shiftPx, g_w);
-        for (int y = 0; y < g_h; ++y) {
-            uint32_t* row = g_bits + static_cast<size_t>(y) * g_w;
-            memmove(row, row + shiftPx, static_cast<size_t>(g_w - shiftPx) * 4);
-            memset(row + (g_w - shiftPx), 0, static_cast<size_t>(shiftPx) * 4);
-        }
-    }
-}
-
-static void RestoreRect(const RECT& r) {
-    for (int y = r.top; y < r.bottom; ++y)
-        memcpy(g_bits + static_cast<size_t>(y) * g_w + r.left, g_cache.data() + static_cast<size_t>(y) * g_w + r.left,
-               static_cast<size_t>(r.right - r.left) * 4);
-}
-
-static float OutlineAlpha(ULONGLONG now);
-
-static RECT ComposeSel(ULONGLONG now) {
-    RECT dirty = {0, 0, 0, 0};
-    if (!g_bits || g_cache.empty()) return dirty;
-    G::RectF cur = CurrentSel(now);
-    RECT nr = OutlineBounds(cur);
-    RECT old = g_outlineRc;
-    UnionRect(&dirty, &old, &nr);
-    if (IsRectEmpty(&dirty)) return dirty;
-    RestoreRect(dirty);
-    G::Bitmap bmp(g_w, g_h, g_w * 4, PixelFormat32bppPARGB, reinterpret_cast<BYTE*>(g_bits));
-    G::Graphics g(&bmp);
-    g.SetSmoothingMode(G::SmoothingModeAntiAlias);
-    g.SetPixelOffsetMode(G::PixelOffsetModeHalf);
-    g.SetClip(G::Rect(dirty.left, dirty.top, dirty.right - dirty.left, dirty.bottom - dirty.top));
-    g_outlineRc = DrawOutline(g, cur, OutlineAlpha(now), now);
-    return dirty;
-}
-
-inline uint32_t Mix(uint32_t a, uint32_t b, uint32_t t) {  // t de 0 a 256
-    uint32_t it = 256 - t;
-    uint32_t rb = ((((a & 0x00FF00FFu) * it) + ((b & 0x00FF00FFu) * t)) >> 8) & 0x00FF00FFu;
-    uint32_t ag = (((((a >> 8) & 0x00FF00FFu) * it) + (((b >> 8) & 0x00FF00FFu) * t)) >> 8) & 0x00FF00FFu;
-    return rb | (ag << 8);
-}
-
-static uint32_t BgPixel() {  // el azul del fondo, ya premultiplicado
-    uint32_t a = kBg.GetA();
-    uint32_t r = (kBg.GetR() * a + 127) / 255, gg = (kBg.GetG() * a + 127) / 255, b = (kBg.GetB() * a + 127) / 255;
-    return (a << 24) | (r << 16) | (gg << 8) | b;
-}
-
-// Una imagen de la transición: la pantalla vieja se va y la nueva entra deslizándose.
-static void BlendFrame(float t, ULONGLONG now) {
-    if (!g_bits || g_prev.size() != g_cache.size()) return;
-    float e = EaseOut(t);
-    int dx = static_cast<int>(U(56));
-    int offOld = static_cast<int>(std::lround(-g_transDir * dx * e));
-    int offNew = static_cast<int>(std::lround(g_transDir * dx * (1 - e)));
-    uint32_t a = static_cast<uint32_t>(e * 256);
-    int contentRight = std::min(g_w, static_cast<int>(U(kPanelU - 4)));
-    int footerTop = std::min(g_h, static_cast<int>(U(FooterLineU() - 4)));
-    uint32_t bg = BgPixel();
-    for (int y = 0; y < g_h; ++y) {
-        const uint32_t* po = g_prev.data() + static_cast<size_t>(y) * g_w;
-        const uint32_t* pn = g_cache.data() + static_cast<size_t>(y) * g_w;
-        uint32_t* out = g_bits + static_cast<size_t>(y) * g_w;
-        if (y < footerTop) {
-            for (int x = 0; x < contentRight; ++x) {
-                int xo = x - offOld, xn = x - offNew;
-                uint32_t o = (xo >= 0 && xo < contentRight) ? po[xo] : bg;
-                uint32_t n = (xn >= 0 && xn < contentRight) ? pn[xn] : bg;
-                out[x] = Mix(o, n, a);
-            }
-        } else {
-            for (int x = 0; x < contentRight; ++x) out[x] = Mix(po[x], pn[x], a);
-        }
-        if (contentRight < g_w) memcpy(out + contentRight, pn + contentRight, static_cast<size_t>(g_w - contentRight) * 4);
-    }
-    G::Bitmap bmp(g_w, g_h, g_w * 4, PixelFormat32bppPARGB, reinterpret_cast<BYTE*>(g_bits));
-    G::Graphics g(&bmp);
-    g.SetSmoothingMode(G::SmoothingModeAntiAlias);
-    g.SetPixelOffsetMode(G::PixelOffsetModeHalf);
-    G::RectF r = g_selTo;
-    r.X += static_cast<float>(offNew);
-    g_outlineRc = DrawOutline(g, r, e, now);
-}
-
+#if PSMENU_VISTAS
 // ===========================================================================
 // Imágenes de prueba del panel (para revisar el diseño)
 // ===========================================================================
@@ -2044,10 +2055,13 @@ static bool PngEncoder(CLSID* out) {
 }
 
 static void MaybeSaveView() {
-    if (!kSaveViews || g_stack.empty() || !g_bits || g_viewCount >= 20 || g_exeDir.empty()) return;
+    if (g_stack.empty() || !g_bits || g_viewCount >= 32 || g_exeDir.empty()) return;
     const Screen& cur = g_stack.back();
     std::wstring title = cur.title;
+    if (g_panel.v < 1) return;
+    if (cur.priv || (cur.main && g_flyKey == L"Party" && g_dc.status() == dc::Status::Ready)) return;
     if (cur.main) title += L" > " + g_flyKey + (cur.focus ? L" (dentro)" : L"");
+    if (cur.player) title = PlayerViewName();
     if (std::find(g_viewsDone.begin(), g_viewsDone.end(), title) != g_viewsDone.end()) return;
     g_viewsDone.push_back(title);
     CLSID png;
@@ -2059,6 +2073,9 @@ static void MaybeSaveView() {
     G::Status st = bmp.Save(path.c_str(), &png, nullptr);
     LogLine(std::wstring(L"Vista guardada: ") + name + L" = " + title + (st == G::Ok ? L"" : L" (FALLO)"));
 }
+#else
+static void MaybeSaveView() {}
+#endif
 
 // ===========================================================================
 // Usuario de Windows (nombre y foto) e icono del juego
@@ -2114,7 +2131,7 @@ static void LoadUserInfo() {
             if (g_avatar) break;
         }
     }
-    LogLine(L"Usuario: " + g_userName + (g_avatar ? L" (con foto)" : L" (sin foto)"));
+    LogLine(g_avatar ? L"Usuario de Windows: con foto" : L"Usuario de Windows: sin foto");
 }
 
 static std::unique_ptr<G::Bitmap> IconToBitmap(HICON icon) {
@@ -2166,6 +2183,66 @@ static std::unique_ptr<G::Bitmap> IconToBitmap(HICON icon) {
     return out;
 }
 
+// Iconos de las otras apps abiertas: se sacan en otro hilo para no frenar el menú.
+static std::mutex g_iconMutex;
+static std::condition_variable g_iconWake;
+static std::deque<std::wstring> g_iconQueue;
+static std::vector<std::pair<std::wstring, HICON>> g_iconDone;
+static std::thread g_iconThread;
+static bool g_iconStop = false;
+
+static void IconWorker() {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    std::unique_lock<std::mutex> lock(g_iconMutex);
+    for (;;) {
+        g_iconWake.wait(lock, [] { return g_iconStop || !g_iconQueue.empty(); });
+        if (g_iconStop) break;
+        const std::wstring path = g_iconQueue.front();
+        g_iconQueue.pop_front();
+        lock.unlock();
+        HICON icon = nullptr;
+        if (SHDefExtractIconW(path.c_str(), 0, 0, &icon, nullptr, 64) != S_OK) icon = nullptr;
+        lock.lock();
+        if (icon) g_iconDone.push_back({path, icon});
+    }
+    lock.unlock();
+    CoUninitialize();
+}
+
+static void RequestAppIcon(const std::wstring& path) {
+    if (g_appIcons.count(path)) return;
+    g_appIcons[path] = nullptr;
+    std::lock_guard<std::mutex> lock(g_iconMutex);
+    g_iconQueue.push_back(path);
+    if (!g_iconThread.joinable()) g_iconThread = std::thread(IconWorker);
+    g_iconWake.notify_one();
+}
+
+static void TakeAppIcons() {
+    std::vector<std::pair<std::wstring, HICON>> done;
+    {
+        std::lock_guard<std::mutex> lock(g_iconMutex);
+        done.swap(g_iconDone);
+    }
+    for (auto& d : done) {
+        g_appIcons[d.first] = IconToBitmap(d.second);
+        DestroyIcon(d.second);
+    }
+    if (!done.empty()) MarkDirty();
+}
+
+static void StopAppIcons() {
+    {
+        std::lock_guard<std::mutex> lock(g_iconMutex);
+        g_iconStop = true;
+        g_iconWake.notify_one();
+    }
+    if (g_iconThread.joinable()) g_iconThread.join();
+    for (auto& d : g_iconDone) DestroyIcon(d.second);
+    g_iconDone.clear();
+    g_appIcons.clear();
+}
+
 static void LoadGameIcon() {
     std::wstring path = HasGame() ? g_game.exePath : L"";
     if (path == g_gameIconPath) return;
@@ -2177,7 +2254,7 @@ static void LoadGameIcon() {
         g_gameIcon = IconToBitmap(big);
         DestroyIcon(big);
     }
-    if (!g_gameIcon) LogLine(L"Aviso: no se pudo sacar el icono de " + g_game.app);
+    if (!g_gameIcon) LogLine(L"Aviso: no se pudo sacar el icono del juego");
 }
 
 // ===========================================================================
@@ -2195,46 +2272,45 @@ static void ApplyGeometry() {
     if (std::fabs(k - g_k) > 0.0001f) {
         g_k = k;
         g_fonts.clear();
+        g_sprites.clear();
+        g_back.clear();
+        for (auto& c : g_coverCache) c.second.scaled.clear();
     }
     g_Hu = hpx / g_k;
     int w = static_cast<int>(std::ceil(U(kPanelU + kShadowU)));
     w = std::min(w, static_cast<int>(g_monitor.right - g_monitor.left));
     EnsureSurface(w, hpx);
-    g_snapSel = true;
-    g_transPending = g_trans = false;
-    g_bands.clear();
+    g_snapSel = g_snapScene = true;
+    g_transOn = false;
     MarkDirty();
 }
 
 // ===========================================================================
 // Abrir y cerrar
 // ===========================================================================
-static int PanelPx() { return std::min(g_w, static_cast<int>(std::ceil(U(kPanelU + kShadowU)))); }
+// Estadística de los fotogramas (para el registro al cerrar).
+static int g_frames = 0;
+static double g_frameSum = 0, g_frameMax = 0;
 
-// Al abrir: las opciones aparecen una detrás de otra, y luego el desplegable.
-static void StartOpenBands(ULONGLONG now) {
-    g_bands.clear();
-    if (g_stack.empty()) return;
-    Screen& s = g_stack.back();
-    AddBand(RECT{0, static_cast<LONG>(U(20)), static_cast<LONG>(U(kPanelU - 4)), static_cast<LONG>(U(110))}, now + 40,
-            kRowMs, 36);
-    int row = 0;
-    ULONGLONG selStart = now + 90;
-    for (size_t i = 0; i < g_slots.size(); ++i) {
-        const Slot& sl = g_slots[i];
-        if (sl.y + sl.h < kListTopU - 8 || sl.y > ListBottomU() + 8) continue;
-        ULONGLONG st = now + 90 + row * kRowDelay;
-        if (static_cast<int>(i) == s.sel) selStart = st;
-        AddBand(SlotRectPx(sl, 12), st, kRowMs, 44);
-        ++row;
-    }
-    AddBand(FlyRectPx(), selStart + 90, kFlyMs + 60, 30, true);
-    g_outlineFrom = selStart + 60;
-    g_outlineDur = 220;
-}
+// La carpeta de sonidos que puede ir junto al programa.
+static std::wstring ExtraSounds() { return g_exeDir.empty() ? std::wstring() : g_exeDir + L"\\PSMenu-Sonidos"; }
 
 static void OpenMenu() {
     if (MenuVisible()) return;
+    ReadMotionSetting();
+    ULONGLONG now = GetTickCount64();
+    // Si aún se estaba cerrando, se da la vuelta desde donde va (con lo mismo).
+    if (g_anim == Anim::Closing && !g_stack.empty() && g_panel.v > 0) {
+        if (g_afterClose) LogLine(L"Menu reabierto a medias: se cancela lo pendiente");
+        g_afterClose = nullptr;
+        g_afterCloseAt = 0;
+        g_panel.target = 1;
+        g_anim = Anim::Opening;
+        blocker::SetMenuOpen(true);
+        snd::Play(snd::Open);
+        MarkDirty();
+        return;
+    }
     HWND fg = GetForegroundWindow();
     g_game = sys::Describe(fg);
     if (g_game.pid == GetCurrentProcessId()) g_game = sys::WindowInfo();
@@ -2242,10 +2318,19 @@ static void OpenMenu() {
     ApplyGeometry();
     LoadGameIcon();
     LoadCustomIcons();
-    std::wstring report = snd::ReloadCustom(custom::SoundsFolder());
+    sys::SyncSounds();  // la copia instalada coge tus sonidos nuevos
+    std::wstring report = snd::ReloadCustom(custom::SoundsFolder(), ExtraSounds());
     if (!report.empty()) LogLine(L"Sonidos:" + report);
+    g_sprites.clear();
+    g_sigChrome.clear();
+    g_sigL.clear();
+    g_sigR.clear();
+    g_coverFade.clear();
+    g_coverWaiting.clear();
 
     g_stack.clear();
+    g_transOn = false;
+    g_anim = Anim::Hidden;
     Push(L"Menú rápido", BuildMain);
     // Como en la PS4: el cursor empieza en la casilla del juego.
     {
@@ -2258,27 +2343,29 @@ static void OpenMenu() {
     g_pendingKey.clear();
     g_afterClose = nullptr;
 
-    ULONGLONG now = GetTickCount64();
-    g_pulseT0 = now;
-    g_popAt = 0;
     g_lastTimed = now;
+    g_pop.Snap(0);
+    g_snapSel = g_snapScene = true;
+    g_panel.v = 0;
+    g_panel.target = 1;
+    g_clock.Reset();
+    g_frames = 0;
+    g_frameSum = g_frameMax = 0;
     RenderContent();
     g_dirty = false;
-    g_flyChanged = false;
-    UpdateSelTarget(true, now);
-    g_snapSel = false;
-    StartOpenBands(now);
-    ComposeFull(now, PanelPx());
-    Logf(L"Menu abierto. Pantalla %ldx%ld, tamaño %ls. Delante: %ls", g_monitor.right - g_monitor.left,
-         g_monitor.bottom - g_monitor.top, kSizeName[g_sizeIdx], g_game.app.c_str());
+    UpdateTargets();
+    ComposeScene();
+    g_compose = false;
+    ComposeBits();
+    Logf(L"Menu abierto. Pantalla %ldx%ld, tamaño %ls%ls", g_monitor.right - g_monitor.left,
+         g_monitor.bottom - g_monitor.top, kSizeName[g_sizeIdx],
+         g_reduced ? L" (animaciones de Windows apagadas)" : L"");
 
     blocker::SetMenuOpen(true);
     snd::Play(snd::Open);
-    Present(255, 0);
+    Present(PanelAlpha(), 0);
     SetWindowPos(g_overlay, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     g_anim = Anim::Opening;
-    g_animStart = now;
-    g_lastFrame = now;
 }
 
 static void CloseMenu(bool sound) {
@@ -2287,115 +2374,19 @@ static void CloseMenu(bool sound) {
     blocker::SetMenuOpen(false);
     if (sound) snd::Play(snd::Close);
     g_anim = Anim::Closing;
-    g_animStart = GetTickCount64();
-    g_trans = g_transPending = false;
+    g_panel.target = 0;
 }
 
-static bool g_bandsWere = false;
-static ULONGLONG g_lastFlySound = 0;
+static double g_lastLive = 0;
 
+// Un fotograma: mueve lo que tenga que moverse y repinta lo justo. Parado no hace nada.
 static void TickAnimation(ULONGLONG now) {
-    if (g_anim == Anim::Opening || g_anim == Anim::Closing) {
-        bool opening = g_anim == Anim::Opening;
-        float t = static_cast<float>(now - g_animStart) / (opening ? kOpenMs : kCloseMs);
-        if (t >= 1) {
-            if (opening) {
-                g_anim = Anim::Shown;
-                ComposeFull(now);
-                Present(255, 0);
-                g_lastFrame = now;
-            } else {
-                g_anim = Anim::Hidden;
-                ShowWindow(g_overlay, SW_HIDE);
-                g_bands.clear();
-                g_hiddenAt = now;
-                if (g_afterClose) g_afterCloseAt = now + 180;  // un respiro para que desaparezca del todo
-            }
-        } else {
-            // El panel entra (o sale) deslizándose desde el borde izquierdo de la pantalla.
-            float hidden = opening ? 1 - EaseOut(t) : EaseIn(t);
-            ComposeFull(now, static_cast<int>(hidden * PanelPx()));
-            BYTE alpha = opening ? 255 : static_cast<BYTE>(255 * std::min(1.0f, (1 - t) / 0.35f));
-            Present(alpha, 0);
-        }
-    } else if (g_anim == Anim::Shown) {
-        if (now - g_lastTopmost > 500) {
-            g_lastTopmost = now;
-            SetWindowPos(g_overlay, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        }
-        if (now - g_lastTimed > 1000) {  // hora, batería y listas que cambian solas
-            g_lastTimed = now;
-            if (!g_stack.empty() && !g_trans) {
-                Screen& s = g_stack.back();
-                if (s.live) Rebuild();
-                else if (s.main) RebuildFly(s);  // el desplegable también se actualiza (volúmenes, apps...)
-            }
-            MarkDirty();
-        }
-        if (!g_toast.empty() && now >= g_toastUntil) {
-            g_toast.clear();
-            MarkDirty();
-        }
-        if (g_dirty && !g_trans) {
-            bool trans = g_transPending;
-            RenderContent();
-            g_dirty = false;
-            UpdateSelTarget(g_snapSel || trans, now);
-            g_snapSel = false;
-            if (g_flyChanged && !trans) {  // otra opción: el desplegable nuevo sale deslizándose
-                AddBand(FlyRectPx(), now, kFlyMs, 30, true);
-                if (now - g_lastFlySound > 140 && g_flyBox.h > 0) {
-                    snd::Play(snd::Fly);
-                    g_lastFlySound = now;
-                }
-            }
-            g_flyChanged = false;
-            if (trans) {
-                g_transPending = false;
-                g_trans = true;
-                g_transAt = now;
-                g_bands.clear();
-            } else {
-                ComposeFull(now);
-                Present(255, 0);
-                if (!BandsActive(now)) MaybeSaveView();
-            }
-            g_lastFrame = now;
-        }
-        if (g_trans) {
-            float t = static_cast<float>(now - g_transAt) / kTransMs;
-            if (t >= 1) {
-                g_trans = false;
-                ComposeFull(now);
-                MaybeSaveView();
-            } else {
-                BlendFrame(t, now);
-            }
-            Present(255, 0);
-            g_lastFrame = now;
-        } else if (BandsActive(now)) {
-            g_bandsWere = true;
-            ComposeFull(now);
-            Present(255, 0);
-            g_lastFrame = now;
-        } else if (g_bandsWere) {  // la última imagen, ya sin nada a medias
-            g_bandsWere = false;
-            g_bands.clear();
-            ComposeFull(now);
-            Present(255, 0);
-            MaybeSaveView();
-            g_lastFrame = now;
-        } else {
-            bool moving = g_selAt != 0 || g_outlineDur != 0 || (g_popAt && now - g_popAt < kPopMs + 20);
-            if (moving || now - g_lastFrame >= 33) {  // marco: deslizándose, rebotando o respirando
-                RECT d = ComposeSel(now);
-                PresentDirty(d);
-                g_lastFrame = now;
-            }
-        }
+    if (g_soundOffAt && now >= g_soundOffAt) {
+        if (g_anim == Anim::Hidden) snd::Sleep();
+        g_soundOffAt = 0;
     }
-
     if (g_anim == Anim::Hidden) {
+        g_clock.Reset();
         if (g_afterClose && g_afterCloseAt && now >= g_afterCloseAt) {
             auto fn = std::move(g_afterClose);
             g_afterClose = nullptr;
@@ -2406,7 +2397,89 @@ static void TickAnimation(ULONGLONG now) {
             snd::Sleep();
             g_hiddenAt = 0;
         }
+        return;
     }
+    if (g_anim != Anim::Closing) {
+        if (now - g_lastTopmost > 500) {
+            g_lastTopmost = now;
+            SetWindowPos(g_overlay, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        if (now - g_lastTimed > 1000) {  // hora, batería y listas que cambian solas
+            g_lastTimed = now;
+            if (!g_stack.empty()) {
+                Screen& s = g_stack.back();
+                if (s.live) Rebuild();
+                else if (s.main) RebuildFly(s);  // la columna derecha también se actualiza
+            }
+            MarkDirty();
+        }
+        if (!g_toast.empty() && now >= g_toastUntil) {
+            g_toast.clear();
+            MarkDirty();
+        }
+    }
+    const double t0 = NowMs();
+    if (g_dirty && g_anim != Anim::Closing) {
+        g_dirty = false;
+        RenderContent();
+        UpdateTargets();
+    }
+
+    const bool moving = AnyMoving();
+    if (!moving) g_clock.Reset();
+    const float dt = moving ? g_clock.Tick(t0) : 0.0f;
+
+    bool panel = false;
+    if (g_panel.Moving()) {
+        const bool opening = g_panel.target > 0.5f;
+        g_panel.Step(dt, opening ? anim::kPanelOpenTau : anim::kPanelCloseTau, opening ? 0.0015f : 0.006f);
+        panel = true;
+        if (!g_panel.Moving()) {
+            if (opening) {
+                g_anim = Anim::Shown;
+            } else {
+                g_anim = Anim::Hidden;
+                ShowWindow(g_overlay, SW_HIDE);
+                g_hiddenAt = now;
+                g_transOn = false;
+                g_coverFade.clear();
+                if (g_afterClose) g_afterCloseAt = now + 180;  // un respiro para que desaparezca del todo
+                if (g_frames)
+                    Logf(L"Animacion: %d fotogramas, media %.1f ms, maximo %.1f ms", g_frames, g_frameSum / g_frames,
+                         g_frameMax);
+                return;
+            }
+        }
+    }
+    const bool content = StepScene(dt) || g_compose;
+    const bool outline = StepOutline(dt) | g_pop.Step(dt, anim::kPopTau, 0.03f);
+
+    if (content || panel) {
+        if (content) ComposeScene();
+        g_compose = false;
+        ComposeBits();
+        Present(PanelAlpha(), 0);
+        const double ms = NowMs() - t0;
+        ++g_frames;
+        g_frameSum += ms;
+        g_frameMax = std::max(g_frameMax, ms);
+    } else if (outline) {
+        const RECT old = g_outlineRc;
+        const RECT nw = OutlineBounds(CurrentSel());
+        RECT d = {0, 0, 0, 0};
+        UnionRect(&d, &old, &nw);
+        RefreshRect(d);
+        g_outlineRc = nw;
+        PresentDirty(d);
+    } else if (g_anim == Anim::Shown && t0 - g_lastLive >= 80) {  // progreso y barritas de sonido
+        g_lastLive = t0;
+        for (const RECT& r : PlayerLive()) {
+            RefreshRect(r);
+            g_outlineRc = OutlineBounds(CurrentSel());
+            PresentDirty(r);
+        }
+    }
+    if (g_anim == Anim::Shown && !AnyMoving()) MaybeSaveView();
 }
 
 // ===========================================================================
@@ -2437,11 +2510,13 @@ static void Refresh() {
 }
 
 static void OnCross() {
+    snd::Press press;
+    if (PlayerOnTop()) return PlayerCross();
     ULONGLONG now = GetTickCount64();
-    if (InMainLeft()) {  // ✕ en la lista izquierda = entrar en el desplegable
-        g_popAt = now;
+    if (InMainLeft()) {  // ✕ en la lista izquierda = entrar en la columna derecha
+        PressDip();
         if (EnterFly()) {
-            snd::Play(snd::Select);
+            snd::Play(snd::Section);
             MarkDirty();
         } else {
             snd::Play(snd::Bump);
@@ -2451,7 +2526,7 @@ static void OnCross() {
     Entry* cur = CurrentEntry();
     if (!cur || !cur->press) return;
     Entry e = *cur;  // copia: la acción puede reconstruir la pantalla
-    g_popAt = now;
+    PressDip();
     if (e.confirm) {
         std::wstring key = L"x:" + g_stack.back().title + L":" + e.label;
         if (g_pendingKey != key || now > g_pendingUntil) {
@@ -2471,12 +2546,14 @@ static void OnCross() {
 }
 
 static void OnSquare() {
+    snd::Press press;
+    if (PlayerOnTop()) return PlayerSquare();
     if (InMainLeft()) return;
     Entry* cur = CurrentEntry();
     if (!cur || !cur->square) return;
     Entry e = *cur;
     ULONGLONG now = GetTickCount64();
-    g_popAt = now;
+    PressDip();
     if (e.squareConfirm) {
         std::wstring key = L"sq:" + g_stack.back().title + L":" + e.label;
         if (g_pendingKey != key || now > g_pendingUntil) {
@@ -2494,44 +2571,59 @@ static void OnSquare() {
 }
 
 static void OnHorizontal(int dir, bool repeat) {
+    snd::Press press;
+    if (!repeat) g_bumped = false;
+    if (PlayerOnTop()) return PlayerHorizontal(dir, repeat);
     if (InMainLeft()) {  // ▶ en la lista izquierda = entrar en el desplegable
         if (dir > 0 && !repeat && EnterFly()) {
-            snd::Play(snd::Move);
+            snd::Play(snd::Section);
             MarkDirty();
         } else if (!repeat) {
-            snd::Play(snd::Bump);
+            BumpSound();
         }
         return;
     }
     Entry* cur = CurrentEntry();
     if (cur && cur->adjust) {
         Entry e = *cur;
+        const bool end = e.kind == Kind::Slider && (dir > 0 ? e.value >= 0.999f : e.value <= 0.001f);
         e.adjust(dir);
-        snd::Play(e.kind == Kind::Slider ? snd::Move : snd::Toggle);
+        if (end) {
+            BumpSound();
+        } else {
+            snd::Play(snd::SideMove);
+            g_bumped = false;
+        }
         g_pendingKey.clear();
         if (MenuVisible()) Refresh();
         return;
     }
     if (dir < 0 && !repeat && LeaveFly()) {  // ◀ dentro del desplegable = volver a la lista
-        snd::Play(snd::Back);
+        snd::Play(snd::Section);
         MarkDirty();
         return;
     }
-    if (!repeat) snd::Play(snd::Bump);
+    if (!repeat) BumpSound();
 }
 
 static void OnVertical(int dir, bool repeat) {
+    snd::Press press;
+    if (!repeat) g_bumped = false;
+    if (PlayerOnTop()) return PlayerVertical(dir, repeat);
     if (MoveVertical(dir)) {
         snd::Play(snd::Move);
+        g_bumped = false;
         MarkDirty();
-    } else if (!repeat) {
-        snd::Play(snd::Bump);
+    } else {
+        BumpSound();
     }
 }
 
 static void OnCircle() {
+    snd::Press press;
+    if (PlayerOnTop()) return PlayerCircle();
     if (LeaveFly()) {
-        snd::Play(snd::Back);
+        snd::Play(snd::Section);
         MarkDirty();
     } else if (g_stack.size() > 1) {
         snd::Play(snd::Back);
@@ -2547,6 +2639,9 @@ static void OnTick() {
     uint32_t pressed = mask & ~g_prevMask;
     uint32_t released = ~mask & g_prevMask;
     g_prevMask = mask;
+    TickMusic(now);
+    TickDiscord(now);
+    TakeAppIcons();
 
     // PS: mantener para abrir; pulsar para cerrar
     if (pressed & input::PS) {
@@ -2589,6 +2684,8 @@ static void OnTick() {
         if (pressed & input::Cross) OnCross();
         if (pressed & input::Square) OnSquare();
         if (pressed & input::Circle) OnCircle();
+        if ((pressed & input::L1) && PlayerOnTop()) PlayerTab(-1);
+        if ((pressed & input::R1) && PlayerOnTop()) PlayerTab(1);
     } else {
         g_repeatButton = 0;
     }
@@ -2651,6 +2748,86 @@ static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+// Copia el registro (el anterior y el actual) junto al programa o en Descargas.
+static std::string ReadWholeFile(const std::wstring& path) {
+    std::string out;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return out;
+    char buf[16384];
+    DWORD n = 0;
+    while (ReadFile(f, buf, sizeof(buf), &n, nullptr) && n && out.size() < 4 * kLogMax) out.append(buf, n);
+    CloseHandle(f);
+    return out;
+}
+
+static bool WriteCopy(const std::wstring& dir, const std::string& text) {
+    if (dir.empty() || lstrcmpiW(dir.c_str(), sys::DataDir().c_str()) == 0) return false;  // ahí está el original
+    HANDLE f = CreateFileW((dir + L"\\PSMenu-registro.txt").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD w = 0;
+    const bool ok = WriteFile(f, text.data(), static_cast<DWORD>(text.size()), &w, nullptr) && w == text.size();
+    CloseHandle(f);
+    return ok;
+}
+
+static void ExportLog() {
+    LogLine(L"Registro: copiar pedido");
+    std::string text = ReadWholeFile(g_logOldPath), now = ReadWholeFile(g_logPath);
+    if (!text.empty() && now.rfind("\xEF\xBB\xBF", 0) == 0) now.erase(0, 3);
+    text += now;
+    if (WriteCopy(g_exeDir, text)) {
+        Toast(L"Copiado: PSMenu-registro.txt, junto a PS Menu", 4500);
+        return;
+    }
+    wchar_t* base = nullptr;
+    std::wstring downloads;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &base)) && base) downloads = base;
+    CoTaskMemFree(base);
+    if (WriteCopy(downloads, text)) Toast(L"Copiado: PSMenu-registro.txt, en Descargas", 4500);
+    else ErrorToast(L"No se pudo copiar el registro.");
+}
+
+// Todo lo que no puede quedarse a medias al salir: primero el mando, luego la música.
+static void ShutdownAll(HWND hwnd) {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    KillTimer(hwnd, TimerTick);
+    KillTimer(hwnd, TimerRefresh);
+    blocker::Disable();
+    StopPear();  // Pear Desktop se cierra con PS Menu
+    Shell_NotifyIconW(NIM_DELETE, &g_nid);
+    g_dcLink.Stop();
+    input::Shutdown();
+    snd::Shutdown();
+}
+
+// El PC ha despertado: se vuelve a conectar todo sin que tengas que hacer nada.
+static void ResumeFromSleep() {
+    LogLine(L"El PC ha despertado: reconectando");
+    g_prevMask = 0;
+    g_psDownAt = 0;
+    g_psHandled = false;
+    g_repeatButton = 0;
+    input::Reopen();
+    blocker::Refresh();
+    snd::DeviceChanged();
+    g_autoRetries = 0;
+    if (!g_pear.Started() && !g_startAt && sys::GetSetting(L"YtmSesion", 0) == 1 && !PearPath().empty()) {
+        g_engineError.clear();
+        g_startAt = GetTickCount64() + 5000;
+    }
+    if (g_dc.status() == dc::Status::Off) g_dcLink.Restart();
+}
+
+// Si el programa falla, lo último que hace es devolver el mando a los juegos.
+static LONG WINAPI OnCrash(EXCEPTION_POINTERS*) {
+    blocker::EmergencyRestore();
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 static LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == g_taskbarCreated && g_taskbarCreated != 0) {
         AddTrayIcon(false);
@@ -2683,29 +2860,49 @@ static LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_DESTROY:
             LogLine(L"Programa cerrado");
-            KillTimer(hwnd, TimerTick);
-            KillTimer(hwnd, TimerRefresh);
-            Shell_NotifyIconW(NIM_DELETE, &g_nid);
             if (g_overlay) DestroyWindow(g_overlay);
-            blocker::Disable();
-            input::Shutdown();
-            snd::Shutdown();
+            ShutdownAll(hwnd);
             PostQuitMessage(0);
             return 0;
+        case WM_QUERYENDSESSION:
+            return TRUE;
+        case WM_ENDSESSION:
+            if (wp) {  // Windows se apaga o se cierra la sesión
+                LogLine(L"Windows se cierra: deshaciendo el bloqueo");
+                ShutdownAll(hwnd);
+            }
+            return 0;
+        case WM_POWERBROADCAST:
+            if (wp == PBT_APMRESUMEAUTOMATIC) ResumeFromSleep();
+            return TRUE;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-// Cierra versiones anteriores que sigan abiertas.
-static void CloseOldCopies() {
-    for (int tries = 0; tries < 30; ++tries) {
+// Cierra versiones anteriores que sigan abiertas, esperando a que terminen del todo.
+// false = hay una que no se deja cerrar.
+static bool CloseOldCopies() {
+    for (int copies = 0; copies < 4; ++copies) {
         HWND old = FindWindowW(L"PSMenuHost", nullptr);
-        if (!old) return;
-        if (tries == 0) LogLine(L"Habia otra copia de PS Menu abierta: le pido que se cierre");
+        if (!old) return true;
+        LogLine(L"Habia otra copia de PS Menu abierta: le pido que se cierre");
+        DWORD pid = 0;
+        GetWindowThreadProcessId(old, &pid);
+        HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
         PostMessageW(old, WM_CLOSE, 0, 0);
-        ::Sleep(100);
+        bool gone = false;
+        if (process) {
+            gone = WaitForSingleObject(process, 8000) == WAIT_OBJECT_0;
+            CloseHandle(process);
+        } else {
+            for (int i = 0; i < 80 && IsWindow(old); ++i) ::Sleep(100);
+            gone = !IsWindow(old);
+        }
+        if (!gone) break;
     }
+    if (!FindWindowW(L"PSMenuHost", nullptr)) return true;
     LogLine(L"Aviso: la otra copia no se cerro");
+    return false;
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
@@ -2715,12 +2912,36 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     StartLog();
     LogLine(std::wstring(L"PS Menu ") + kVersionText + L" abierto");
 
-    CloseOldCopies();
+    SetUnhandledExceptionFilter(OnCrash);
+    std::set_terminate([] {
+        blocker::EmergencyRestore();
+        abort();
+    });
+
+    if (!CloseOldCopies()) {
+        if (!quietStart)
+            MessageBoxW(nullptr,
+                        L"Hay otra versión de PS Menu abierta y no se deja cerrar.\n\n"
+                        L"Ciérrala desde su icono junto al reloj (clic derecho, Salir) o reinicia el PC, "
+                        L"y vuelve a abrir esta.",
+                        L"PS Menu", MB_OK | MB_ICONWARNING);
+        return 0;
+    }
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"PSMenu.App.Instance");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+    bool taken = GetLastError() == ERROR_ALREADY_EXISTS;
+    // Una copia anterior puede estar arrancando y no tener ventana todavía: se le da
+    // un rato para que aparezca y se le pide que se cierre.
+    for (int i = 0; i < 40 && taken; ++i) {
+        if (mutex) CloseHandle(mutex);
+        ::Sleep(500);
+        CloseOldCopies();
+        mutex = CreateMutexW(nullptr, TRUE, L"PSMenu.App.Instance");
+        taken = GetLastError() == ERROR_ALREADY_EXISTS;
+    }
+    if (taken) {
         LogLine(L"Ya habia otra copia de esta version abierta; salgo");
         if (!quietStart)
-            MessageBoxW(nullptr, L"PS Menu ya está abierto. Busca su icono junto al reloj.", L"PS Menu",
+            MessageBoxW(nullptr, L"PS Menu ya está abierto. Busca su icono junto al reloj.\n\nSi no lo ves, reinicia el PC y vuelve a abrirlo.", L"PS Menu",
                         MB_OK | MB_ICONINFORMATION);
         return 0;
     }
@@ -2763,9 +2984,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     snd::SetLogger(LogLine);
     snd::Init();
     custom::EnsureFolders();
+    g_covers.SetCacheDir(sys::DataDir() + L"\\Portadas");
+    ReadMotionSetting();
     {
-        std::wstring report = snd::ReloadCustom(custom::SoundsFolder());
-        LogLine(L"Carpeta para personalizar: " + custom::Folder());
+        sys::SyncSounds();  // la copia instalada coge tus sonidos nuevos
+        std::wstring report = snd::ReloadCustom(custom::SoundsFolder(), ExtraSounds());
         if (!report.empty()) LogLine(L"Sonidos:" + report);
     }
     snd::SetVolume(kSoundVol[g_soundIdx]);
@@ -2818,6 +3041,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     SetTimer(g_host, TimerTick, 15, nullptr);
     SetTimer(g_host, TimerRefresh, 1500, nullptr);
     LogLine(L"Listo");
+    ScheduleEngine();
+    LoadDiscord();
 
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0) {
@@ -2831,6 +3056,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     g_families.clear();
     g_avatar.reset();
     g_gameIcon.reset();
+    g_covers.Stop();  // los hilos de las portadas, antes de apagar GDI+
+    StopAppIcons();
+    g_coverCache.clear();
+    g_sprites.clear();
+    g_layL = g_layR = Sprite();
+    g_measure.reset();
+    g_measureBmp.reset();
     G::GdiplusShutdown(g_gdiplusToken);
     CoUninitialize();
     if (mutex) {

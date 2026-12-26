@@ -25,6 +25,8 @@ void CleanupLeftovers();
 // Activa el bloqueo. Si falla, message explica por qué (en español, corto).
 bool Enable(PadType type, std::wstring& message);
 void Disable();
+// Solo para cuando el programa está fallando: devuelve el mando sin esperar a nadie.
+void EmergencyRestore();
 bool Enabled();
 
 // Avisar cuando el menú se abre o se cierra.

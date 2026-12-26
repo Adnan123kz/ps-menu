@@ -10,6 +10,7 @@
 #include "audio.h"  // FriendlyExeName
 
 namespace sys {
+void SetText(const wchar_t* key, const std::wstring& value);
 namespace {
 
 void SendKey(WORD vk, bool up) {
@@ -113,6 +114,46 @@ std::wstring SelfPath() {
 }
 
 std::wstring IniPath() { return DataDir() + L"\\ajustes.ini"; }
+
+// Deja "to" igual que "from": copia lo nuevo o cambiado y quita lo que ya no está.
+void MirrorSounds(const std::wstring& from, const std::wstring& to) {
+    if (Lower(from) == Lower(to)) return;
+    const DWORD attr = GetFileAttributesW(from.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) return;  // sin origen no se toca
+    CreateDirectoryW(to.c_str(), nullptr);
+    WIN32_FIND_DATAW d;
+    HANDLE h = FindFirstFileW((from + L"\\*").c_str(), &d);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            const std::wstring target = to + L"\\" + d.cFileName;
+            WIN32_FILE_ATTRIBUTE_DATA have;
+            const bool same = GetFileAttributesExW(target.c_str(), GetFileExInfoStandard, &have) &&
+                              have.nFileSizeLow == d.nFileSizeLow && have.nFileSizeHigh == d.nFileSizeHigh &&
+                              CompareFileTime(&have.ftLastWriteTime, &d.ftLastWriteTime) == 0;
+            if (!same) CopyFileW((from + L"\\" + d.cFileName).c_str(), target.c_str(), FALSE);
+        } while (FindNextFileW(h, &d));
+        FindClose(h);
+    }
+    h = FindFirstFileW((to + L"\\*").c_str(), &d);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (GetFileAttributesW((from + L"\\" + d.cFileName).c_str()) == INVALID_FILE_ATTRIBUTES)
+            DeleteFileW((to + L"\\" + d.cFileName).c_str());
+    } while (FindNextFileW(h, &d));
+    FindClose(h);
+}
+
+// La carpeta PSMenu-Sonidos que está junto a "self" se copia junto a la copia instalada,
+// y se recuerda de dónde salió para refrescarla cuando cambie.
+void CopySounds(const std::wstring& self, const std::wstring& dir) {
+    const std::wstring from = self.substr(0, self.find_last_of(L"\\/")) + L"\\PSMenu-Sonidos";
+    const std::wstring to = dir + L"\\PSMenu-Sonidos";
+    if (Lower(from) == Lower(to) || GetFileAttributesW(from.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    SetText(L"SonidosOrigen", from);
+    MirrorSounds(from, to);
+}
 
 }  // namespace
 
@@ -276,6 +317,7 @@ bool SetAutostart(bool on, std::wstring& error) {
             ok = false;
         }
         if (ok) {
+            CopySounds(self, dir);
             std::wstring cmd = L"\"" + target + L"\" --inicio";
             ok = RegSetValueExW(key, kRunValue, 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()),
                                 static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t))) ==
@@ -291,9 +333,33 @@ bool SetAutostart(bool on, std::wstring& error) {
     return ok;
 }
 
+void SyncSounds() {
+    wchar_t self[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(nullptr, self, MAX_PATH);
+    if (!n || n >= MAX_PATH) return;
+    const std::wstring path(self, n), dir = DataDir();
+    const std::wstring own = path.substr(0, path.find_last_of(L"\\/"));
+    if (Lower(own) == Lower(dir)) {  // somos la copia instalada
+        const std::wstring from = GetText(L"SonidosOrigen");
+        if (!from.empty()) MirrorSounds(from, dir + L"\\PSMenu-Sonidos");
+    } else if (AutostartEnabled()) {
+        CopySounds(path, dir);
+    }
+}
+
 // ---------------------------------------------------------------- ajustes
 int GetSetting(const wchar_t* key, int def) {
     return static_cast<int>(GetPrivateProfileIntW(L"PSMenu", key, def, IniPath().c_str()));
+}
+
+std::wstring GetText(const wchar_t* key) {
+    wchar_t buf[1024];
+    DWORD n = GetPrivateProfileStringW(L"PSMenu", key, L"", buf, 1024, IniPath().c_str());
+    return std::wstring(buf, n);
+}
+
+void SetText(const wchar_t* key, const std::wstring& value) {
+    WritePrivateProfileStringW(L"PSMenu", key, value.c_str(), IniPath().c_str());
 }
 
 void SetSetting(const wchar_t* key, int value) {

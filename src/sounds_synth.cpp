@@ -12,14 +12,16 @@ int Resolve(Sound event, unsigned have) {
     if (have & (1u << event)) return event;
     Sound other = event;
     switch (event) {
+        case SideMove:
+        case Select:
         case Toggle: other = Move; break;
-        case Select: other = SideMove; break;
         case Open:
-        case Close:
-        case Back:
-        case Fly: other = Section; break;
+        case Close: other = Section; break;
         case Bump: other = Error; break;
-        default: break;  // mover, mover_lado, seccion, error y mensaje no tienen sustituto
+        case Menu:  // primero "menu", luego "mover_lado" y, si no, "seccion"
+            other = (have & (1u << SwapFile)) ? SwapFile : Section;
+            break;
+        default: break;  // mover, seccion, error y mensaje no tienen sustituto
     }
     return (have & (1u << other)) ? static_cast<int>(other) : kSilent;
 }
@@ -118,44 +120,20 @@ static std::vector<short> ToPcm(std::vector<float> b) {
 
 std::vector<short> Make(Sound s) {
     std::vector<float> b;
+    // Los mismos grupos que con tus sonidos: moverse, pasar de menú, sección, error y mensaje.
     switch (s) {
-        case Move:  // "toc" corto y suave
-            Tone(b, 1180, 1040, 0.03, 0.0, 0.09, 0.30, 0.0015, 0.020, 0.18);
-            Noise(b, 0.0, 0.006, 0.05, 0.0005, 0.0015, 0.6);
-            break;
-        case Select:  // dos notas que suben (la → mi)
-            Tone(b, 880.0, 880.0, 0, 0.0, 0.26, 0.24, 0.002, 0.07, 0.25);
-            Tone(b, 1318.5, 1318.5, 0, 0.055, 0.32, 0.22, 0.002, 0.09, 0.20);
-            break;
-        case Back:  // dos notas que bajan (do → sol)
-            Tone(b, 1046.5, 1046.5, 0, 0.0, 0.18, 0.20, 0.002, 0.05, 0.20);
-            Tone(b, 784.0, 784.0, 0, 0.05, 0.25, 0.18, 0.002, 0.07, 0.15);
-            break;
-        case Open:  // barrido hacia arriba + campanita
-            Tone(b, 520, 1040, 0.12, 0.0, 0.17, 0.16, 0.03, 0.06, 0.10);
-            Noise(b, 0.0, 0.18, 0.06, 0.05, 0.06, 0.15);
-            Tone(b, 1568, 1568, 0, 0.09, 0.36, 0.18, 0.002, 0.11, 0.25);
-            break;
-        case Close:  // barrido hacia abajo
-            Tone(b, 980, 490, 0.14, 0.0, 0.17, 0.17, 0.01, 0.05, 0.10);
-            Noise(b, 0.0, 0.14, 0.045, 0.02, 0.04, 0.15);
-            break;
-        case Toggle:  // "clic" doble
-            Tone(b, 1500, 1500, 0, 0.0, 0.05, 0.22, 0.001, 0.012, 0.30);
-            Tone(b, 2200, 2200, 0, 0.025, 0.05, 0.16, 0.001, 0.012, 0.20);
-            break;
-        case Fly:  // "fiu" suave: se abre el desplegable
+        case Menu:
+        case SwapFile:  // "fiu" suave: pasas a otro menú
             Tone(b, 700, 1150, 0.06, 0.0, 0.10, 0.12, 0.012, 0.035, 0.12);
             Noise(b, 0.0, 0.09, 0.035, 0.02, 0.03, 0.25);
             break;
-        case SideMove:  // "tic" más agudo y breve: moverse a los lados
-            Tone(b, 1560, 1480, 0.02, 0.0, 0.06, 0.24, 0.0012, 0.013, 0.15);
-            Noise(b, 0.0, 0.005, 0.04, 0.0004, 0.0012, 0.7);
-            break;
-        case Section:  // dos toques que suben: cambias de zona o de pestaña
+        case Open:
+        case Close:
+        case Section:  // dos toques que suben
             Tone(b, 784.0, 830.0, 0.02, 0.0, 0.09, 0.22, 0.002, 0.025, 0.20);
             Tone(b, 1175.0, 1175.0, 0, 0.04, 0.14, 0.20, 0.002, 0.035, 0.20);
             break;
+        case Bump:
         case Error:  // dos notas graves iguales: algo no ha salido bien
             Tone(b, 330, 311, 0.05, 0.0, 0.10, 0.28, 0.004, 0.045, 0.35);
             Tone(b, 277, 262, 0.05, 0.11, 0.17, 0.28, 0.004, 0.060, 0.35);
@@ -165,9 +143,9 @@ std::vector<short> Make(Sound s) {
             Tone(b, 1318.5, 1318.5, 0, 0.08, 0.34, 0.17, 0.003, 0.09, 0.20);
             Tone(b, 1568.0, 1568.0, 0, 0.16, 0.46, 0.17, 0.003, 0.14, 0.25);
             break;
-        case Bump:  // golpe grave: no hay más opciones por ahí
-        default:
-            Tone(b, 260, 220, 0.05, 0.0, 0.09, 0.33, 0.002, 0.025, 0.30);
+        default:  // moverse, elegir y marcar: "toc" corto y suave
+            Tone(b, 1180, 1040, 0.03, 0.0, 0.09, 0.30, 0.0015, 0.020, 0.18);
+            Noise(b, 0.0, 0.006, 0.05, 0.0005, 0.0015, 0.6);
             break;
     }
     return ToPcm(b);

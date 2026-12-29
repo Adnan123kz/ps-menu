@@ -1,5 +1,5 @@
 // Pruebas de la navegación de la mini pantalla de YouTube Music.
-// g++ -std=c++17 -Wall -Wextra tests/test_ytm_view.cpp src/ytm_view.cpp -o /tmp/t && /tmp/t
+// g++ -std=c++17 -Wall -Wextra tests/test_ytm_view.cpp src/ytm_view.cpp src/lang.cpp -o /tmp/t && /tmp/t
 #include <cstdio>
 
 #include "../src/ytm_view.h"

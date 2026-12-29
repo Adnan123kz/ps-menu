@@ -16,13 +16,6 @@ void MediaPlayPause();
 void MediaNext();
 void MediaPrevious();
 
-// --- Capturas
-enum class CaptureTool { Nvidia = 0, Windows = 1 };
-void Screenshot(CaptureTool tool);
-void SaveReplay(CaptureTool tool);       // guardar los últimos segundos
-void ToggleRecording(CaptureTool tool);  // empezar / parar grabación
-void ToggleInstantReplay();              // solo NVIDIA: encender/apagar la repetición
-
 // --- Ventanas abiertas
 struct WindowInfo {
     HWND hwnd = nullptr;
@@ -36,6 +29,7 @@ WindowInfo Describe(HWND hwnd);
 bool IsShellWindow(HWND hwnd);  // escritorio, barra de tareas, explorador...
 bool SwitchTo(HWND hwnd);
 void CloseApp(HWND hwnd);       // como pulsar la X de la ventana
+bool CanForceClose(DWORD pid);  // false: es una pieza de Windows (Explorador, apps de la Tienda)
 bool ForceClose(DWORD pid);     // matar el proceso
 
 // --- Energía
@@ -43,7 +37,16 @@ bool Sleep();
 bool Restart();
 bool Shutdown();
 
-// --- Arranque con Windows (copia el programa a %LOCALAPPDATA%\PSMenu)
+// --- Instalado con el instalador (hay un instalado.ini junto al programa)
+bool Installed();
+// El idioma elegido en el instalador ("" si no está instalado).
+std::wstring InstallerLanguage();
+// La primera vez que se abre instalado: aplica lo elegido en el instalador sin pisar
+// lo que ya tuvieras. No hace nada las demás veces.
+void FirstInstalledRun();
+
+// --- Arranque con Windows (instalado: el propio programa; suelto: una copia en
+//     %LOCALAPPDATA%\PSMenu)
 bool AutostartEnabled();
 bool SetAutostart(bool on, std::wstring& error);
 

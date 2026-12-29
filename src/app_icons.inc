@@ -146,6 +146,26 @@ static bool VectorIcon(G::Graphics& g, const std::wstring& name, const G::Color&
         p.Line(-22, 11, 22, 11);
         p.Dot(8, -11, 6.0f);
         p.Dot(-8, 11, 6.0f);
+    } else if (name == L"ayuda") {  // interrogación en un círculo
+        p.Circle(0, 0, 19.0f);
+        p.Arc(0, -4.5f, 6.0f, 190.0f, 260.0f);
+        p.Line(0, 1.5f, 0, 4.0f);
+        p.Dot(0, 10.5f, 2.6f);
+    } else if (name == L"idioma") {  // globo del mundo
+        p.Circle(0, 0, 19.0f);
+        p.Lines({{-19, 0}, {19, 0}});
+        p.Lines({{0, -19}, {-7, -12}, {-10, 0}, {-7, 12}, {0, 19}});
+        p.Lines({{0, -19}, {7, -12}, {10, 0}, {7, 12}, {0, 19}});
+    } else if (name == L"colores") {  // paleta de pintor
+        G::GraphicsPath pal;
+        pal.AddArc(-20.0f, -20.0f, 40.0f, 40.0f, 40.0f, 320.0f);
+        pal.AddBezier(20.0f, 0.0f, 20.0f, 8.0f, 6.0f, 3.0f, 6.0f, 10.0f);
+        pal.AddBezier(6.0f, 10.0f, 6.0f, 15.0f, 16.0f, 15.0f, 15.3f, 12.9f);
+        g.DrawPath(&p.pen, &pal);
+        p.Dot(-10, -4, 3.6f);
+        p.Dot(-1, -11, 3.6f);
+        p.Dot(10, -7, 3.6f);
+        p.Dot(-6, 8, 3.6f);
     } else if (name == L"mando") {
         PadShape(g, c, 0, 0, 46, 32, kStroke);
     } else if (name == L"forzar") {

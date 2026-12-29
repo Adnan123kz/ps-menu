@@ -1,12 +1,25 @@
 #!/bin/sh
-# Pruebas que se pueden ejecutar en Linux (mando, sonidos, animaciones, música y Discord).
+# Pruebas que se pueden ejecutar en Linux.
 set -e
 cd "$(dirname "$0")"
 mkdir -p build
-g++ -std=c++17 -O2 -Wall -Wextra tests/test_dualsense.cpp -o build/test_dualsense && ./build/test_dualsense
-g++ -std=c++17 -O2 -Wall -Wextra tests/test_sounds.cpp src/sounds_synth.cpp -o build/test_sounds && ./build/test_sounds
-g++ -std=c++17 -O2 -Wall -Wextra tests/test_custom.cpp src/custom_core.cpp -o build/test_custom && ./build/test_custom
-g++ -std=c++17 -O2 -Wall -Wextra tests/test_anim.cpp -o build/test_anim && ./build/test_anim
-g++ -std=c++17 -O2 -Wall -Wextra tests/test_cache.cpp -o build/test_cache && ./build/test_cache
-g++ -std=c++17 -O2 -Wall -Wextra tests/test_ytm_view.cpp src/ytm_view.cpp -o build/test_ytm_view && ./build/test_ytm_view
-g++ -std=c++17 -O2 -Wall -Wextra tests/test_discord.cpp src/discord.cpp -o build/test_discord && ./build/test_discord
+run() {
+    name=$1; shift
+    g++ -std=c++17 -O1 -Wall -Wextra "tests/test_$name.cpp" "$@" -o "build/test_$name" -lpthread
+    printf '%-10s ' "$name"
+    "./build/test_$name" | tail -1
+}
+run dualsense
+run sounds src/sounds_synth.cpp
+run custom src/custom_core.cpp
+run anim
+run cache
+run theme
+run tour
+run lang src/lang.cpp
+run setup
+run winmode
+run capture src/lang.cpp
+run ytm_view src/ytm_view.cpp src/lang.cpp
+run ytm_retry src/ytm.cpp src/lang.cpp
+run discord src/discord.cpp src/lang.cpp

@@ -35,6 +35,8 @@ struct Page {
     std::string error;
     std::vector<Section> sections;
     uint64_t at = 0;  // cuándo llegó
+    // YouTube Music aún se está cargando: se vuelve a pedir sola un rato, sin enseñar error.
+    uint64_t firstTry = 0, retryAt = 0;
 };
 
 enum class Status {

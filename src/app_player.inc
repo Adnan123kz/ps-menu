@@ -6,7 +6,10 @@
 enum class Mini { Content, Connecting, Loading, Error, SignIn, SigningIn, NotInstalled, Empty };
 static const wchar_t* const kMiniName[] = {L"contenido",  L"conectando",     L"cargando",      L"error",
                                            L"sin sesion", L"iniciando sesion", L"no instalado", L"vacio"};
-static const wchar_t* const kTabName[ytmview::kTabs] = {L"Inicio", L"Top", L"Playlists", L"Cola"};
+static std::wstring TabName(int i) {
+    static const lang::K names[ytmview::kTabs] = {lang::S_TAB_HOME, lang::S_TAB_TOP, lang::S_TAB_PLAYLISTS, lang::S_TAB_QUEUE};
+    return T(names[i]);
+}
 
 // Un sitio de la pantalla: una pestaña o el contenido de una playlist, álbum o artista.
 struct Place {
@@ -75,31 +78,45 @@ static void PlayerFill(std::vector<ytmview::Row>& rows, ULONGLONG now) {
     g_rowsOffset = 0;
     g_miniBar = false;
     if (!g_pear.Started() && PearPath().empty()) {
-        PlayerState(Mini::NotInstalled, L"Para ver tu YouTube Music aquí hace falta Pear Desktop (gratis).");
-        rows.push_back(ButtonRow(L"download", "Descargar Pear Desktop"));
+        if (g_pearSetup == PearSetup::Running) {
+            PlayerState(Mini::NotInstalled, T(lang::S_INSTALLING_YTM));
+            return;
+        }
+        PlayerState(Mini::NotInstalled, g_pearSetup == PearSetup::Failed
+                                            ? T(g_pearSetupWhy)
+                                            : std::wstring(T(lang::S_NEED_PEAR)));
+        rows.push_back(ButtonRow(L"install", lang::Utf8(lang::S_INSTALL_YTM)));
+        if (g_pearSetup == PearSetup::Failed) rows.push_back(ButtonRow(L"download", lang::Utf8(lang::S_OPEN_PAGE)));
+        return;
+    }
+    // Recién instalado desde aquí: lo siguiente es iniciar sesión.
+    if (g_pearSetup == PearSetup::Done && !g_pear.Started() && !g_startAt && g_engineError.empty() &&
+        sys::GetSetting(L"YtmSesion", 0) != 1) {
+        PlayerState(Mini::SignIn, T(lang::S_NOT_SIGNED));
+        rows.push_back(ButtonRow(L"signin", lang::Utf8(lang::S_SIGN_IN)));
         return;
     }
     if (g_signIn) {
-        PlayerState(Mini::SigningIn, L"Inicia sesión en la ventana de YouTube Music.");
-        rows.push_back(ButtonRow(L"signin", "Ver la ventana"));
+        PlayerState(Mini::SigningIn, T(lang::S_SIGN_IN_WINDOW));
+        rows.push_back(ButtonRow(L"signin", lang::Utf8(lang::S_SEE_WINDOW)));
         return;
     }
     if (!g_pear.Started()) {
         if (g_startAt) {
-            PlayerState(Mini::Connecting, L"Conectando con YouTube Music…");
+            PlayerState(Mini::Connecting, T(lang::S_CONNECTING_YTM));
             return;
         }
-        PlayerState(Mini::Error, g_engineError.empty() ? L"YouTube Music está cerrado." : g_engineError);
-        rows.push_back(ButtonRow(L"retry", "Reintentar"));
+        PlayerState(Mini::Error, g_engineError.empty() ? T(lang::S_YTM_CLOSED) : g_engineError);
+        rows.push_back(ButtonRow(L"retry", lang::Utf8(lang::S_RETRY)));
         return;
     }
     if (g_ytm.status() != ytm::Status::Ready) {
         if (g_waitingSince && now - g_waitingSince > 45000) {
-            PlayerState(Mini::Error, L"No se pudo conectar con YouTube Music.");
-            rows.push_back(ButtonRow(L"retry", "Reintentar"));
-            rows.push_back(ButtonRow(L"signin", "Iniciar sesión"));
+            PlayerState(Mini::Error, T(lang::S_NO_CONNECT));
+            rows.push_back(ButtonRow(L"retry", lang::Utf8(lang::S_RETRY)));
+            rows.push_back(ButtonRow(L"signin", lang::Utf8(lang::S_SIGN_IN)));
         } else {
-            PlayerState(Mini::Connecting, L"Conectando con YouTube Music…");
+            PlayerState(Mini::Connecting, T(lang::S_CONNECTING_YTM));
         }
         return;
     }
@@ -107,10 +124,10 @@ static void PlayerFill(std::vector<ytmview::Row>& rows, ULONGLONG now) {
     if (!g_ytm.state().logged) {
         // Mientras la página carga puede decir "sin sesión" un momento: se espera un poco.
         if (g_notLoggedSince && now - g_notLoggedSince > 5000) {
-            PlayerState(Mini::SignIn, L"No has iniciado sesión en YouTube Music.");
-            rows.push_back(ButtonRow(L"signin", "Iniciar sesión"));
+            PlayerState(Mini::SignIn, T(lang::S_NOT_SIGNED));
+            rows.push_back(ButtonRow(L"signin", lang::Utf8(lang::S_SIGN_IN)));
         } else {
-            PlayerState(Mini::Connecting, L"Conectando con YouTube Music…");
+            PlayerState(Mini::Connecting, T(lang::S_CONNECTING_YTM));
         }
         return;
     }
@@ -123,7 +140,7 @@ static void PlayerFill(std::vector<ytmview::Row>& rows, ULONGLONG now) {
         item.title = p.title;
         item.img = p.img;
         item.video = "playall";
-        if (p.key.rfind("VL", 0) == 0) head.items.push_back(item);  // "Reproducir todo"
+        if (p.key.rfind("VL", 0) == 0) head.items.push_back(item);  // lang::Utf8(lang::S_PLAY_ALL)
         rows.push_back(head);
     }
     const ytm::Page* page = g_ytm.Get(p.key);
@@ -135,7 +152,7 @@ static void PlayerFill(std::vector<ytmview::Row>& rows, ULONGLONG now) {
         g_mini = Mini::Error;
         g_miniText = Wide(page->error);
         if (!detail) g_rowsOffset = 190;
-        rows.push_back(ButtonRow(L"reload", "Reintentar"));
+        rows.push_back(ButtonRow(L"reload", lang::Utf8(lang::S_RETRY)));
         return;
     }
     std::vector<ytmview::Row> body;
@@ -145,8 +162,8 @@ static void PlayerFill(std::vector<ytmview::Row>& rows, ULONGLONG now) {
         body = ytmview::Carousels(page->sections);
     } else if (g_tab == ytmview::Tab::Playlists) {
         ytm::Item liked;
-        liked.title = "Canciones que te gustan";
-        liked.sub = "Tu lista automática";
+        liked.title = lang::Utf8(lang::S_LIKED_SONGS);
+        liked.sub = lang::Utf8(lang::S_AUTO_PLAYLIST);
         liked.browse = "VLLM";
         body = ytmview::PlaylistGrid(page->sections, liked);
     } else {
@@ -154,10 +171,10 @@ static void PlayerFill(std::vector<ytmview::Row>& rows, ULONGLONG now) {
     }
     if (body.empty()) {
         g_mini = Mini::Empty;
-        g_miniText = g_tab == ytmview::Tab::Queue && !detail ? L"La cola está vacía. Pon algo desde Inicio."
-                                                             : L"Aquí no hay nada que mostrar.";
+        g_miniText = g_tab == ytmview::Tab::Queue && !detail ? T(lang::S_QUEUE_EMPTY)
+                                                             : T(lang::S_NOTHING_HERE);
         if (!detail) g_rowsOffset = 190;
-        rows.push_back(ButtonRow(L"reload", "Volver a cargar"));
+        rows.push_back(ButtonRow(L"reload", lang::Utf8(lang::S_RELOAD)));
         return;
     }
     for (auto& r : body) rows.push_back(std::move(r));
@@ -289,10 +306,10 @@ static void NoteTime();
 
 // Nombre corto de una página para el registro (sin títulos ni datos de la cuenta).
 static std::wstring PageKind(const std::string& key) {
-    if (key == "home") return L"Inicio";
-    if (key == "charts") return L"Top";
-    if (key == "library") return L"Playlists";
-    if (key == "queue") return L"Cola";
+    if (key == "home") return T(lang::S_TAB_HOME);
+    if (key == "charts") return T(lang::S_TAB_TOP);
+    if (key == "library") return T(lang::S_TAB_PLAYLISTS);
+    if (key == "queue") return T(lang::S_TAB_QUEUE);
     if (key.rfind("VL", 0) == 0) return L"de una playlist";
     if (key.rfind("MPRE", 0) == 0) return L"de un album";
     return L"de un artista u otra";
@@ -311,9 +328,9 @@ static void PlayerTick(ULONGLONG now) {
             size_t items = 0;
             for (const auto& s : page->sections) items += s.items.size();
             if (!page->error.empty())
-                LogLine(L"Musica: ERROR en la pagina " + PageKind(key) + L": " + Wide(page->error));
+                LogLine(L"Musica: ERROR en la pagina " + lang::ForLog(PageKind(key)) + L": " + lang::ForLog(Wide(page->error)));
             else if (first || key != "queue")  // la cola se pide cada poco: solo la primera vez
-                Logf(L"Musica: pagina %ls cargada: %d apartados, %d elementos", PageKind(key).c_str(),
+                Logf(L"Musica: pagina %ls cargada: %d apartados, %d elementos", lang::ForLog(PageKind(key)).c_str(),
                      static_cast<int>(page->sections.size()), static_cast<int>(items));
         }
     }
@@ -416,7 +433,7 @@ static std::string PlaceId() {
 static void TabLayout(float x[ytmview::kTabs], float w[ytmview::kTabs]) {
     float total = 0;
     for (int i = 0; i < ytmview::kTabs; ++i) {
-        w[i] = MeasureU(Measurer(), kTabName[i], kFontText, 29, G::FontStyleBold) + 6;
+        w[i] = MeasureU(Measurer(), TabName(i), kFontText, 29, G::FontStyleBold) + 6;
         total += w[i];
     }
     const float left = 388, right = 910;
@@ -549,7 +566,7 @@ static void PlayerTargets(bool snap) {
     const bool song = g_miniBar && !s.video.empty();
     BarSong now;
     if (song) now = BarSong{s.video, s.img, s.like, Wide(s.title), Wide(s.artist)};
-    else now.title = L"Nada sonando";
+    else now.title = T(lang::S_NOTHING_PLAYING);
     const float playing = s.playing ? 1.0f : 0.0f;
     if (now.video != g_songNow.video || now.title != g_songNow.title) {
         g_songOld = g_songNow;
@@ -612,7 +629,7 @@ static void DrawButtonBox(G::Graphics& g, const std::wstring& label, float x, fl
 static const Sprite& LikedSprite(float s) {
     return Cached(L"liked" + std::to_wstring(static_cast<int>(s)), s, s, [&](G::Graphics& g) {
         FillRoundU(g, 0, 0, s, s, 6, kAvatarBg);
-        DrawIcon(g, L"\uEB52", s / 2, s / 2, s * 0.4f, kText);
+        DrawIcon(g, L"\uEB52", s / 2, s / 2, s * 0.4f, kOnAvatar);
     });
 }
 
@@ -672,7 +689,7 @@ static void DrawRow(const Canvas& out, const ytmview::Row& row, int index, float
                   TxtWrap(g, title, kFontLight, 38, kText, 0, 20, ytmview::kWidth - 250, 118);
                   if (button) {
                       const ytmview::Rect r = ytmview::Cell(row, 0, 0);
-                      DrawButtonBox(g, L"Reproducir todo", r.x - ytmview::kLeft - 250, r.y, r.w, r.h);
+                      DrawButtonBox(g, T(lang::S_PLAY_ALL), r.x - ytmview::kLeft - 250, r.y, r.w, r.h);
                   }
               }),
               ytmview::kLeft + 250, y, clip);
@@ -709,7 +726,7 @@ static void DrawMiniHeader(G::Graphics& g) {
     TabLayout(x, w);
     for (int i = 0; i < ytmview::kTabs; ++i) {
         const bool active = i == static_cast<int>(g_tab);
-        Txt(g, kTabName[i], kFontText, 29, active ? G::FontStyleBold : G::FontStyleRegular, active ? kText : kSub, x[i],
+        Txt(g, TabName(i), kFontText, 29, active ? G::FontStyleBold : G::FontStyleRegular, active ? kText : kSub, x[i],
             40, w[i], 50);
     }
     FillU(g, 0, 106, 969, 2, kLine);
@@ -736,7 +753,7 @@ static void DrawProgress(const Canvas& out) {
           869, y - 18, clip);
     FillAA(out, U(130), U(y - 3), U(746), U(6), kTrack, 1, clip);
     if (song && s.dur > 0)
-        FillAA(out, U(130), U(y - 3), U(746 * std::max(0.0f, std::min(1.0f, t / s.dur))), U(6), kText, 1, clip);
+        FillAA(out, U(130), U(y - 3), U(746 * std::max(0.0f, std::min(1.0f, t / s.dur))), U(6), kFill, 1, clip);
 }
 
 static const float kEqX = 462.0f;
@@ -789,7 +806,7 @@ static bool QueueShown() { return g_details.empty() && g_tab == ytmview::Tab::Qu
 
 static void ComposePlayerContent(const Canvas& out) {
     const Place& p = CurPlace();
-    FillAA(out, U(g_tabX.v), U(92), U(g_tabW.v), U(6), kText, 1, FullClip(out));
+    FillAA(out, U(g_tabX.v), U(92), U(g_tabW.v), U(6), kFill, 1, FullClip(out));
     const float top = kMiniTopU, bottom = MiniBottomU();
     const Clip clip = MiniClip();
     const float base = top + g_rowsOffset - g_vAnim.v;
@@ -826,6 +843,7 @@ static std::vector<RECT> PlayerLive() {
         RECT r = {std::max(0L, static_cast<LONG>(U(x))), std::max(0L, static_cast<LONG>(U(y))),
                   std::min(static_cast<LONG>(g_w), static_cast<LONG>(std::ceil(U(x + w)))),
                   std::min(static_cast<LONG>(g_h), static_cast<LONG>(std::ceil(U(y + h))))};
+        if (r.right <= r.left || r.bottom <= r.top) return RECT{0, 0, 0, 0};
         for (int yy = r.top; yy < r.bottom; ++yy)  // primero el fondo, limpio
             memcpy(g_flat.data() + static_cast<size_t>(yy) * g_w + r.left,
                    g_chrome.data() + static_cast<size_t>(yy) * g_w + r.left, static_cast<size_t>(r.right - r.left) * 4);
@@ -855,25 +873,25 @@ static std::vector<std::pair<std::wstring, std::wstring>> PlayerHints() {
     const Place& p = CurPlace();
     std::vector<std::pair<std::wstring, std::wstring>> hints;
     if (p.focus.bar && p.focus.adjust) {
-        hints.push_back({L"\u25C0\u25B6", L"Volumen"});
-        hints.push_back({L"\u2715", L"Listo"});
+        hints.push_back({L"\u25C0\u25B6", T(lang::S_VOLUME)});
+        hints.push_back({L"\u2715", T(lang::S_DONE)});
     } else {
         float x, y, w, h;
         if (PlayerSelU(x, y, w, h)) {
-            const wchar_t* cross = L"Elegir";
-            if (p.focus.bar) cross = p.focus.button == ytmview::kVolumeButton ? L"Cambiar volumen" : L"Pulsar";
+            std::wstring cross = T(lang::S_CHOOSE);
+            if (p.focus.bar) cross = p.focus.button == ytmview::kVolumeButton ? T(lang::S_CHANGE_VOLUME) : T(lang::S_PRESS);
             else if (g_mini == Mini::Content) {
                 const ytmview::Row& r = g_rows[p.focus.row];
                 const ytm::Item& it = r.items[p.focus.col];
-                cross = r.type == ytmview::RowType::DetailHead || !it.video.empty() || it.browse.empty() ? L"Reproducir"
-                                                                                                       : L"Abrir";
+                cross = r.type == ytmview::RowType::DetailHead || !it.video.empty() || it.browse.empty() ? T(lang::S_PLAY)
+                                                                                                       : T(lang::S_OPEN);
             }
             hints.push_back({L"\u2715", cross});
         }
-        if (g_miniBar) hints.push_back({L"\u25A1", g_ytm.state().playing ? L"Pausar" : L"Seguir"});
-        hints.push_back({L"L1 R1", L"Pestañas"});
+        if (g_miniBar) hints.push_back({L"\u25A1", g_ytm.state().playing ? T(lang::S_PAUSE) : T(lang::S_RESUME)});
+        hints.push_back({L"L1 R1", T(lang::S_TABS)});
     }
-    hints.push_back({L"\u25CB", L"Atrás"});
+    hints.push_back({L"\u25CB", T(lang::S_BACK)});
     return hints;
 }
 
@@ -909,8 +927,8 @@ static void RenderPlayer(G::Graphics& g) {
         DrawMessage(g, g_miniText, 27, kSub, top + 360, 90);
     if (g_mini == Mini::Loading) {  // huecos mientras llega la lista
         const float y = top + (g_details.empty() ? 30.0f : 280.0f);
-        Txt(g, L"Cargando…", kFontText, 27, G::FontStyleRegular, kSub, ytmview::kLeft, y, 400, 40);
-        G::SolidBrush hole(G::Color(150, 30, 58, 134));
+        Txt(g, T(lang::S_LOADING), kFontText, 27, G::FontStyleRegular, kSub, ytmview::kLeft, y, 400, 40);
+        G::SolidBrush hole(kSkeleton);
         for (int i = 0; i < 4; ++i)
             g.FillRectangle(&hole, U(ytmview::kLeft + i * 224.0f), U(y + 56), U(196), U(196));
     }
@@ -922,11 +940,11 @@ static void RenderPlayer(G::Graphics& g) {
         const ytm::State& s = g_ytm.state();
         const float y = barTop + 127;
         FillRoundU(g, 34, barTop + 104, 935, 46, 9, kToastBg);
-        Txt(g, L"Volumen", kFontText, 24, G::FontStyleRegular, kText, 54, y - 20, 120, 40);
+        Txt(g, T(lang::S_VOLUME), kFontText, 24, G::FontStyleRegular, kText, 54, y - 20, 120, 40);
         DrawChevron(g, 198, y, -1, kText);
         const float v = std::max(0.0f, std::min(1.0f, s.volume / 100.0f));
         FillRoundU(g, 228, y - 4, 634, 8, 4, kTrack);
-        if (v > 0.001f) FillRoundU(g, 228, y - 4, 634 * v, 8, 4, kText);
+        if (v > 0.001f) FillRoundU(g, 228, y - 4, 634 * v, 8, 4, kFill);
         DrawChevron(g, 890, y, 1, kText);
         Txt(g, std::to_wstring(s.volume), kFontText, 24, G::FontStyleRegular, kText, 900, y - 20, 58, 40,
             G::StringAlignmentFar);
@@ -937,7 +955,7 @@ static void RenderPlayer(G::Graphics& g) {
 // Nombre de la imagen de prueba (sin títulos de tus listas).
 #if PSMENU_VISTAS
 static std::wstring PlayerViewName() {
-    std::wstring name = std::wstring(L"YouTube Music / ") + kTabName[static_cast<int>(g_tab)];
+    std::wstring name = std::wstring(L"YouTube Music / ") + TabName(static_cast<int>(g_tab));
     if (!g_details.empty()) name += L" / detalle";
     name += std::wstring(L" [") + kMiniName[static_cast<int>(g_mini)] + L"]";
     if (CurPlace().focus.bar) name += CurPlace().focus.adjust ? L" (volumen)" : L" (barra)";
@@ -1004,7 +1022,7 @@ static void PlayerHorizontal(int dir, bool) {
 
 static void PlayToast(const std::string& title, const wchar_t* what) {
     g_userAskedMusic = true;
-    Toast(L"Reproduciendo: " + Wide(title));
+    Toast(T(lang::S_PLAYING, {Wide(title)}));
     LogLine(std::wstring(L"Musica: pedido reproducir ") + what);
 }
 
@@ -1017,7 +1035,7 @@ static void BarPress(int button) {
         case 3: g_ytm.Like(); LogLine(L"Musica: pedido me gusta"); break;
         case 4:
             g_ytm.Shuffle();
-            Toast(L"Cola mezclada");
+            Toast(T(lang::S_QUEUE_SHUFFLED));
             LogLine(L"Musica: pedido mezclar");
             break;
         case 5: g_ytm.Repeat(); LogLine(L"Musica: pedido repetir"); break;
@@ -1043,14 +1061,16 @@ static void PlayerCross() {
     const ytmview::RowType type = g_rows[r].type;
     const ytm::Item item = g_rows[r].items[p.focus.col];
     const std::string key = p.key;
-    snd::Play(snd::Select);
+    const size_t depth = g_stack.size(), pages = g_details.size();
+    g_soundLater = false;
     PressDip();
     if (type == ytmview::RowType::Button) {
-        if (item.video == "download") DownloadPear();
+        if (item.video == "install") InstallPear();
+        else if (item.video == "download") DownloadPear();
         else if (item.video == "retry") RetryEngine();
         else if (item.video == "signin") SignIn();
         else {
-            LogLine(L"Musica: volver a cargar la pagina " + PageKind(key));
+            LogLine(L"Musica: volver a cargar la pagina " + lang::ForLog(PageKind(key)));
             g_ytm.Reload(key);
         }
         if (MenuVisible()) PlayerChanged();
@@ -1072,12 +1092,14 @@ static void PlayerCross() {
         detail.title = item.title;
         detail.img = item.img;
         g_details.push_back(detail);
-        LogLine(L"Musica: abrir pagina " + PageKind(item.browse));
+        LogLine(L"Musica: abrir pagina " + lang::ForLog(PageKind(item.browse)));
         PlayerChanged();
     } else {
         g_ytm.Play("", item.playlist);
         PlayToast(item.title, L"una lista");
     }
+    if (g_details.size() > pages) snd::Play(snd::Menu);
+    else PressSound(depth, snd::Select);
 }
 
 static void PlayerSquare() {
@@ -1093,7 +1115,7 @@ static void PlayerSquare() {
 
 static void PlayerCircle() {
     Place& p = CurPlace();
-    snd::Play(snd::Back);
+    snd::Play(p.focus.bar && p.focus.adjust ? snd::Select : snd::Menu);
     if (p.focus.bar && p.focus.adjust) {
         p.focus.adjust = false;
         MarkDirty();
@@ -1124,7 +1146,7 @@ static void PlayerTab(int dir) {
         g_tabPlace[3].placed = false;
         g_tabPlace[3].anchor = ytmview::Anchor();
     }
-    LogLine(std::wstring(L"Musica: pestaña ") + kTabName[static_cast<int>(g_tab)]);
+    LogLine(L"Musica: pestaña " + std::to_wstring(static_cast<int>(g_tab)));
     snd::Play(snd::Section);
     PlayerChanged();
 }

@@ -1,4 +1,5 @@
 build/
 *.exe
+!descargar/PSMenu-Instalar.exe
 *.o
 *.wav

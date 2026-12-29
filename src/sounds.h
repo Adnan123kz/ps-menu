@@ -8,7 +8,9 @@
 
 namespace snd {
 
-enum Sound { Move = 0, Select, Back, Open, Close, Toggle, Bump, Fly, SideMove, Section, Error, Message, kCount };
+// SideMove: a los lados dentro de lo mismo. Menu: pasar de un menú a otro.
+// SwapFile no se toca nunca por sí mismo: es el archivo "mover_lado", que vale para Menu.
+enum Sound { Move = 0, Select, Open, Close, Toggle, Bump, SideMove, Section, Error, Message, Menu, SwapFile, kCount };
 
 void SetLogger(void (*log)(const std::wstring&));
 void Init();                 // genera los sonidos (no abre el audio todavía)

@@ -7,6 +7,7 @@
 #include <initializer_list>
 #include <vector>
 
+#include "lang.h"
 #include "audio.h"  // FriendlyExeName
 
 namespace sys {
@@ -162,28 +163,6 @@ void MediaPlayPause() { Chord({VK_MEDIA_PLAY_PAUSE}); }
 void MediaNext() { Chord({VK_MEDIA_NEXT_TRACK}); }
 void MediaPrevious() { Chord({VK_MEDIA_PREV_TRACK}); }
 
-// ---------------------------------------------------------------- capturas
-// NVIDIA: Alt+F1 captura, Alt+F10 guardar repetición, Alt+F9 grabar,
-//         Alt+Mayús+F10 encender/apagar la repetición.
-// Windows (Xbox Game Bar): Win+Alt+ImprPant captura, Win+Alt+G últimos
-//         segundos, Win+Alt+R grabar.
-void Screenshot(CaptureTool tool) {
-    if (tool == CaptureTool::Nvidia) Chord({VK_MENU, VK_F1});
-    else Chord({VK_LWIN, VK_MENU, VK_SNAPSHOT});
-}
-
-void SaveReplay(CaptureTool tool) {
-    if (tool == CaptureTool::Nvidia) Chord({VK_MENU, VK_F10});
-    else Chord({VK_LWIN, VK_MENU, 'G'});
-}
-
-void ToggleRecording(CaptureTool tool) {
-    if (tool == CaptureTool::Nvidia) Chord({VK_MENU, VK_F9});
-    else Chord({VK_LWIN, VK_MENU, 'R'});
-}
-
-void ToggleInstantReplay() { Chord({VK_MENU, VK_SHIFT, VK_F10}); }
-
 // ---------------------------------------------------------------- ventanas
 bool IsShellWindow(HWND h) {
     if (!h) return true;
@@ -207,7 +186,7 @@ WindowInfo Describe(HWND h) {
     std::wstring exe = Lower(FileName(w.exePath));
     if (exe == L"applicationframehost.exe" || w.exePath.empty()) w.app = w.title;
     else w.app = audio::FriendlyExeName(w.exePath);
-    if (exe == L"explorer.exe") w.app = L"Explorador de archivos";
+    if (exe == L"explorer.exe") w.app = T(lang::S_EXPLORER);
     return w;
 }
 
@@ -242,8 +221,18 @@ void CloseApp(HWND h) {
     if (IsWindow(h)) PostMessageW(h, WM_CLOSE, 0, 0);
 }
 
-bool ForceClose(DWORD pid) {
+bool CanForceClose(DWORD pid) {
     if (pid == 0 || pid == GetCurrentProcessId()) return false;
+    std::wstring name = ProcessPath(pid);
+    name = name.substr(name.find_last_of(L'\\') + 1);
+    for (const wchar_t* windows : {L"explorer.exe", L"ApplicationFrameHost.exe", L"dwm.exe", L"sihost.exe",
+                                   L"ShellExperienceHost.exe", L"StartMenuExperienceHost.exe", L"SearchHost.exe"})
+        if (_wcsicmp(name.c_str(), windows) == 0) return false;
+    return true;
+}
+
+bool ForceClose(DWORD pid) {
+    if (!CanForceClose(pid)) return false;
     HANDLE proc = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
     if (!proc) return false;
     bool ok = TerminateProcess(proc, 1) != FALSE;
@@ -254,7 +243,7 @@ bool ForceClose(DWORD pid) {
 // ---------------------------------------------------------------- energía
 bool Sleep() {
     typedef BOOLEAN(WINAPI * SetSuspendStateFn)(BOOLEAN, BOOLEAN, BOOLEAN);
-    HMODULE m = LoadLibraryW(L"powrprof.dll");
+    HMODULE m = LoadLibraryExW(L"powrprof.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!m) return false;
     auto fn = reinterpret_cast<SetSuspendStateFn>(
         reinterpret_cast<void*>(GetProcAddress(m, "SetSuspendState")));
@@ -289,6 +278,56 @@ std::wstring DataDir() {
     return dir;
 }
 
+static std::wstring InstallIni() {
+    const std::wstring self = SelfPath();
+    return self.empty() ? self : self.substr(0, self.find_last_of(L"\\/")) + L"\\instalado.ini";
+}
+
+bool Installed() { return GetFileAttributesW(InstallIni().c_str()) != INVALID_FILE_ATTRIBUTES; }
+
+std::wstring InstallerLanguage() {
+    if (!Installed()) return L"";
+    wchar_t code[8] = L"";
+    GetPrivateProfileStringW(L"Instalado", L"Idioma", L"", code, 8, InstallIni().c_str());
+    return code;
+}
+
+static void SetDword(const wchar_t* path, const wchar_t* name, DWORD value) {
+    HKEY key;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, path, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr) != ERROR_SUCCESS)
+        return;
+    RegSetValueExW(key, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value));
+    RegCloseKey(key);
+}
+
+void FirstInstalledRun() {
+    if (!Installed() || GetSetting(L"PrimerArranque", 0) == 1) return;
+    const std::wstring ini = InstallIni();
+    auto chosen = [&](const wchar_t* key) {
+        return static_cast<int>(GetPrivateProfileIntW(L"Instalado", key, 0, ini.c_str())) == 1;
+    };
+    // Lo que ya esté en ajustes.ini manda.
+    if (GetText(L"Bloqueo").empty()) SetSetting(L"Bloqueo", chosen(L"Bloqueo") ? 1 : 0);
+    if (GetText(L"VentanaAuto").empty()) SetSetting(L"VentanaAuto", chosen(L"JuegosEnVentana") ? 1 : 0);
+    if (chosen(L"AbrirAlIniciar")) {
+        std::wstring error;
+        SetAutostart(true, error);
+    }
+    if (chosen(L"Grabar30s")) {  // la grabación de Windows, con los últimos 30 segundos
+        const wchar_t* dvr = L"Software\\Microsoft\\Windows\\CurrentVersion\\GameDVR";
+        DWORD already = 0, size = sizeof(already);
+        RegGetValueW(HKEY_CURRENT_USER, dvr, L"HistoricalCaptureEnabled", RRF_RT_REG_DWORD, nullptr, &already, &size);
+        SetDword(dvr, L"AppCaptureEnabled", 1);
+        if (already != 1) {  // si ya grababa, se respeta la duración que tenga puesta
+            SetDword(dvr, L"HistoricalCaptureEnabled", 1);
+            SetDword(dvr, L"HistoricalBufferLength", 30);
+            SetDword(dvr, L"HistoricalBufferLengthUnit", 1);
+        }
+        SetDword(L"System\\GameConfigStore", L"GameDVR_Enabled", 1);
+    }
+    SetSetting(L"PrimerArranque", 1);
+}
+
 bool AutostartEnabled() {
     HKEY key;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_READ, &key) != ERROR_SUCCESS) return false;
@@ -301,39 +340,42 @@ bool SetAutostart(bool on, std::wstring& error) {
     HKEY key;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, kRunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key,
                         nullptr) != ERROR_SUCCESS) {
-        error = L"No se pudo abrir el registro de Windows";
+        error = T(lang::S_SYSTEM_DIR_FAILED);
         return false;
     }
     bool ok = true;
     if (on) {
         std::wstring self = SelfPath();
         std::wstring dir = DataDir();
-        std::wstring target = dir + L"\\PSMenu.exe";
+        // Instalado, arranca el propio programa; suelto, una copia tuya.
+        const bool installed = Installed();
+        std::wstring target = installed ? self : dir + L"\\PSMenu.exe";
         if (self.empty() || dir.empty()) {
-            error = L"No se encontró la carpeta del programa";
+            error = T(lang::S_NO_PROGRAM_DIR);
             ok = false;
         } else if (Lower(self) != Lower(target) && !CopyFileW(self.c_str(), target.c_str(), FALSE)) {
-            error = L"No se pudo copiar el programa (¿ya está abierto desde allí?)";
+            error = T(lang::S_COPY_PROGRAM_FAILED);
             ok = false;
         }
         if (ok) {
-            CopySounds(self, dir);
+            if (!installed) CopySounds(self, dir);
             std::wstring cmd = L"\"" + target + L"\" --inicio";
             ok = RegSetValueExW(key, kRunValue, 0, REG_SZ, reinterpret_cast<const BYTE*>(cmd.c_str()),
                                 static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t))) ==
                  ERROR_SUCCESS;
-            if (!ok) error = L"No se pudo guardar en el registro";
+            if (!ok) error = T(lang::S_REG_SAVE_FAILED);
         }
     } else {
         LONG rc = RegDeleteValueW(key, kRunValue);
         ok = (rc == ERROR_SUCCESS || rc == ERROR_FILE_NOT_FOUND);
-        if (!ok) error = L"No se pudo quitar del registro";
+        if (!ok) error = T(lang::S_REG_REMOVE_FAILED);
     }
     RegCloseKey(key);
     return ok;
 }
 
 void SyncSounds() {
+    if (Installed()) return;  // los sonidos se leen de su propia carpeta
     wchar_t self[MAX_PATH];
     const DWORD n = GetModuleFileNameW(nullptr, self, MAX_PATH);
     if (!n || n >= MAX_PATH) return;

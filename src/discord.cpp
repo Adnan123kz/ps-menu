@@ -1,4 +1,5 @@
 #include "discord.h"
+#include "lang.h"
 
 #include <algorithm>
 #include <cstring>
@@ -311,6 +312,20 @@ bool ParseAppId(const std::string& clipboard, std::string& id) {
     return true;
 }
 
+std::string ChooseAppId(const std::string& setting, const std::string& fromTokens) {
+    std::string id;
+    if (ParseAppId(setting, id) || ParseAppId(fromTokens, id)) return id;
+    return "";
+}
+
+std::string GuideUrl(const std::wstring& language) {
+    const char* file = language == L"de"   ? "README.de.md"
+                       : language == L"en" ? "README.en.md"
+                       : language == L"ca" ? "README.ca.md"
+                                           : "README.md";
+    return std::string("https://github.com/Adnan123kz/ps-menu/blob/main/") + file + "#discord";
+}
+
 bool ParseDmLink(const std::string& clipboard, std::string& id) {
     std::string s = Trim(clipboard);
     for (const char* host : {"https://discord.com", "https://ptb.discord.com", "https://canary.discord.com",
@@ -349,12 +364,12 @@ std::string FormBody(const std::vector<std::pair<std::string, std::string>>& fie
 
 const char* ErrorText(Err e) {
     switch (e) {
-        case Err::Denied: return "No has aceptado el aviso. Vuelve a pulsar Conectar.";
-        case Err::NotAllowed: return "Discord no permite esta app. Mira que el ID sea de tu app.";
-        case Err::PublicClient: return "Activa Public Client en tu app de Discord.";
-        case Err::Redirect: return "Añade http://127.0.0.1 en Redirects de tu app.";
-        case Err::Timeout: return "Discord no contesta. Prueba otra vez.";
-        case Err::Generic: return "Discord no ha podido hacerlo. Prueba otra vez.";
+        case Err::Denied: return lang::Utf8(lang::S_DC_DENIED);
+        case Err::NotAllowed: return lang::Utf8(lang::S_DC_NOT_ALLOWED);
+        case Err::PublicClient: return lang::Utf8(lang::S_DC_PUBLIC_CLIENT);
+        case Err::Redirect: return lang::Utf8(lang::S_DC_REDIRECT);
+        case Err::Timeout: return lang::Utf8(lang::S_DC_TIMEOUT);
+        case Err::Generic: return lang::Utf8(lang::S_DC_GENERIC);
         default: return "";
     }
 }
@@ -414,6 +429,7 @@ void Client::ResetSession() {
     friendsAsked_ = dmAsked_ = 0;
     rest_.clear();
     candidate_ = Tokens();
+    dmCall_.clear();
 }
 
 void Client::Connect(Writer writer) {
@@ -603,9 +619,9 @@ void Client::ForgetTokens() {
 void Client::HttpDone(int id, int status, const std::string& body) {
     auto rest = rest_.find(id);
     if (rest != rest_.end()) {
-        const Rest kind = rest->second.kind;
+        const RestPending r = rest->second;
         rest_.erase(rest);
-        RestDone(kind, status, body);
+        RestDone(r, status, body);
         return;
     }
     if (grant_ == Grant::None || id != grantId_) return;  // anular tokens, o ya no interesa
@@ -676,7 +692,15 @@ void Client::Logout() {
             HttpRequest{nextHttp_++, "/api/oauth2/token/revoke", FormBody({{"token", token}, {"client_id", owner}}), ""});
     grant_ = Grant::None;
     upgrade_ = 0;
-    dm_.clear();
+    if (!dm_.empty()) {
+        dm_.clear();
+        SaveChats();
+    }
+    owner_.clear();
+    notDm_.clear();
+    apiMiss_.clear();
+    apiOff_ = false;
+    apiWait_ = 0;
     ForgetTokens();
     unread_ = 0;
     if (writer_) wantsClose_ = true;  // sesión nueva sin permiso
@@ -702,16 +726,16 @@ void Client::Tick(uint64_t nowMs, int64_t unixSeconds) {
             if (writer_) SetStatus(Status::NeedAuth);
         }
     }
-    std::vector<Rest> late;
+    std::vector<RestPending> late;
     for (auto it = rest_.begin(); it != rest_.end();) {
         if (now_ > it->second.deadline) {
-            late.push_back(it->second.kind);
+            late.push_back(it->second);
             it = rest_.erase(it);
         } else {
             ++it;
         }
     }
-    for (Rest r : late) RestDone(r, 0, std::string());
+    for (const RestPending& r : late) RestDone(r, 0, std::string());
     std::vector<Pending> expired;
     for (auto it = pending_.begin(); it != pending_.end();) {
         if (now_ > it->second.deadline) {
@@ -795,6 +819,18 @@ void Client::Response(const Pending& p, bool ok, const void* raw) {
             }
             if (ok) {
                 selfId_ = Str(Obj(d, "user"), "id");
+                if (!selfId_.empty()) {
+                    if (!owner_.empty() && owner_ != selfId_) {  // otra cuenta: sus chats no valen
+                        dm_.clear();
+                        notDm_.clear();
+                        apiMiss_.clear();
+                        apiOff_ = false;
+                        owner_ = selfId_;
+                        SaveChats();
+                        Note("chats-otra-cuenta", 0, 0);
+                    }
+                    owner_ = selfId_;
+                }
                 notifications_ = tokens_.rung != 4;
                 relScope_ = tokens_.rung == 0 || tokens_.rung == 1;
                 dmScope_ = tokens_.rung == 0 || tokens_.rung == 2;
@@ -847,6 +883,7 @@ void Client::Response(const Pending& p, bool ok, const void* raw) {
                     if (ParseMember(v, selfId_, m)) members_.push_back(m);
                 }
             Change();
+            LearnFromCall(raw);
             return;
         }
         case Req::Select: {
@@ -866,6 +903,7 @@ void Client::Response(const Pending& p, bool ok, const void* raw) {
                 ev.isFriend = p.flag;
                 events_.push_back(ev);
             } else if (p.flag) {
+                if (code == 4005) Forget(p.arg, std::string(), "chat-olvidado", code);  // ese canal ya no vale
                 Event ev;
                 ev.type = Event::FriendFailed;
                 ev.arg = p.arg;
@@ -930,10 +968,11 @@ void Client::Response(const Pending& p, bool ok, const void* raw) {
                 ev.arg = p.arg;
                 ev.name = Str(u, "global_name");
                 if (ev.name.empty()) ev.name = Str(u, "username");
-                // De paso se aprende cuál es el chat de esa persona (si es de dos).
                 const std::string user = Id(u, "id");
-                if (!user.empty() && list.size() <= 2 && Loose(d, "type", 1) == 1) dm_[user] = p.arg;
                 if (!ev.name.empty()) events_.push_back(ev);
+                // De paso se aprende cuál es el chat de esa persona (si es de dos).
+                if (list.size() <= 2 && Loose(d, "type", 1) == 1 && Str(d, "guild_id").empty())
+                    Learn(user, p.arg, Way::Link);
                 break;
             }
             Change();
@@ -958,6 +997,27 @@ void Client::Response(const Pending& p, bool ok, const void* raw) {
             RequestRest(Rest::Relationships);  // otra vía, una vez
             return;
         }
+        case Req::MessageChat: {  // ¿el aviso venía de un chat privado? (no se lee nada más)
+            if (!ok) return;
+            if (Loose(d, "type", -1) != 1 || !Str(d, "guild_id").empty()) {
+                if (notDm_.size() < 500) notDm_.insert(p.arg);
+                return;
+            }
+            const json& list = Obj(d, "recipients");
+            if (list.is_array() && !list.empty()) {
+                bool there = false;
+                for (const auto& u : list) there |= Id(u, "id") == p.arg2;
+                if (!there) return;
+            }
+            Learn(p.arg2, p.arg, Way::Message);
+            return;
+        }
+        case Req::SelectText:
+            if (!ok) {
+                Note("abrir-chat-error", code, 0);
+                if (code == 4005) Forget(p.arg, std::string(), "chat-olvidado", code);
+            }
+            return;
         default:  // suscripciones: si una no se puede, lo demás sigue
             return;
     }
@@ -998,6 +1058,136 @@ void Client::RefreshFriends() {
     }
 }
 
+void Client::SaveChats() {
+    Event ev;
+    ev.type = Event::SaveChats;
+    events_.push_back(ev);
+}
+
+std::string Client::ChatsJson() const {
+    if (dm_.empty()) return std::string();
+    json chats = json::object();
+    for (const auto& d : dm_) chats[d.first] = d.second;
+    return Dump(json{{"owner", owner_}, {"chats", chats}});
+}
+
+void Client::LoadChats(const std::string& text) {
+    dm_.clear();
+    owner_.clear();
+    const json j = json::parse(text, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) return;
+    const json& chats = Obj(j, "chats");
+    if (!chats.is_object()) return;
+    for (const auto& item : chats.items()) {
+        if (!item.value().is_string() || dm_.size() >= 2000) continue;
+        const std::string channel = item.value().get<std::string>();
+        if (Snowflake(item.key()) && Snowflake(channel)) dm_[item.key()] = channel;
+    }
+    owner_ = Str(j, "owner");
+    Note("chats-guardados", 0, static_cast<int>(dm_.size()));
+}
+
+const Friend* Client::FindFriend(const std::string& user) const {
+    for (const auto& f : friends_)
+        if (f.id == user) return &f;
+    return nullptr;
+}
+
+bool Client::Learn(const std::string& user, const std::string& channel, Way way) {
+    if (!Snowflake(user) || !Snowflake(channel) || user == selfId_) return false;
+    auto it = dm_.find(user);
+    if (it != dm_.end() && it->second == channel) return false;
+    if (it == dm_.end() && dm_.size() >= 2000) return false;
+    // Un chat privado es de una sola persona: lo que se creyera antes, fuera.
+    for (auto other = dm_.begin(); other != dm_.end();)
+        other = other->second == channel && other->first != user ? dm_.erase(other) : std::next(other);
+    dm_[user] = channel;
+    const char* stage = way == Way::Call      ? "aprendido-llamada"
+                        : way == Way::Message ? "aprendido-mensaje"
+                        : way == Way::Link    ? "aprendido-enlace"
+                                              : "aprendido-web";
+    Note(stage, 0, static_cast<int>(dm_.size()));
+    SaveChats();
+    const Friend* f = FindFriend(user);
+    if (way != Way::Api && f) {
+        Event ev;
+        ev.type = Event::Learned;
+        ev.arg = user;
+        ev.name = f->name;
+        events_.push_back(ev);
+    }
+    Change();
+    return true;
+}
+
+void Client::Forget(const std::string& channel, const std::string& keep, const char* stage, int code) {
+    bool gone = false;
+    for (auto it = dm_.begin(); it != dm_.end();) {
+        if (it->second == channel && it->first != keep) {
+            if (code) apiMiss_.insert(it->first);  // que no se vuelva a preguntar y repetir
+            it = dm_.erase(it);
+            gone = true;
+        } else {
+            ++it;
+        }
+    }
+    if (!gone) return;
+    Note(stage, code, static_cast<int>(dm_.size()));
+    SaveChats();
+    Change();
+}
+
+// Estás en una llamada: si es de un chat privado, se apunta de quién es.
+void Client::LearnFromCall(const void* raw) {
+    const json& d = *static_cast<const json*>(raw);
+    dmCall_.clear();
+    const std::string channel = Id(d, "id");
+    if (channel.empty() || Loose(d, "type", -1) != 1 || !Str(d, "guild_id").empty() || selfId_.empty()) return;
+    dmCall_ = channel;
+    Note("llamada-privada", 0, static_cast<int>(dm_.size()));
+    std::vector<std::string> others;
+    const json& recipients = Obj(d, "recipients");
+    if (recipients.is_array())
+        for (const auto& u : recipients) {
+            const std::string id = Id(u, "id");
+            if (!id.empty() && id != selfId_) others.push_back(id);
+        }
+    if (others.empty())
+        for (const auto& m : members_)
+            if (m.id != selfId_) others.push_back(m.id);
+    // Solo se apunta cuando se ve quién es. Si aún no ha contestado, se espera:
+    // adivinarlo podría acabar llamando a otra persona.
+    if (others.size() == 1) LearnFromVoice(others[0]);
+}
+
+// Alguien que está en tu llamada privada: ese chat es suyo.
+void Client::LearnFromVoice(const std::string& user) {
+    if (dmCall_.empty() || !Snowflake(user) || user == selfId_) return;
+    Forget(dmCall_, user, "chat-corregido", 0);
+    if (FindFriend(user)) Learn(user, dmCall_, Way::Call);
+}
+
+bool Client::LookupDm(const std::string& user) {
+    if (status_ != Status::Ready || tokens_.access.empty() || !Snowflake(user)) return false;
+    if (apiOff_ || apiMiss_.count(user) || now_ < apiWait_) return false;
+    for (const auto& r : rest_)
+        if (r.second.kind == Rest::Dm && r.second.user == user) return true;
+    HttpRequest req;
+    req.id = nextHttp_++;
+    req.path = "/api/v10/users/@me/dms/" + user;
+    req.bearer = tokens_.access;
+    http_.push_back(req);
+    rest_[req.id] = RestPending{Rest::Dm, now_ + 2500, user};
+    Note("chat-web-intento", 0, static_cast<int>(dm_.size()));
+    return true;
+}
+
+void Client::OpenChat(const std::string& channel) {
+    if (status_ != Status::Ready || !Snowflake(channel)) return;
+    Command("SELECT_TEXT_CHANNEL", Dump(json{{"channel_id", channel}}),
+            Pending{Req::SelectText, channel, "", false, 0});
+}
+
 void Client::RequestRest(Rest kind) {
     if (tokens_.access.empty()) return;
     for (const auto& r : rest_)
@@ -1007,14 +1197,55 @@ void Client::RequestRest(Rest kind) {
     req.path = kind == Rest::Relationships ? "/api/v10/users/@me/relationships" : "/api/v10/users/@me/channels";
     req.bearer = tokens_.access;
     http_.push_back(req);
-    rest_[req.id] = RestPending{kind, now_ + 20000};
+    rest_[req.id] = RestPending{kind, now_ + 20000, ""};
 }
 
-void Client::RestDone(Rest kind, int status, const std::string& body) {
+void Client::RestDone(const RestPending& r, int status, const std::string& body) {
+    const Rest kind = r.kind;
+    if (kind == Rest::Dm) {
+        const json j = json::parse(body, nullptr, false);
+        static const json none = json::object();
+        const json& d = j.is_discarded() ? none : j;
+        bool found = false;
+        if (status == 200 && Loose(d, "type", -1) == 1 && !Id(d, "id").empty()) {
+            const json& list = Obj(d, "recipients");
+            bool theirs = !list.is_array() || list.empty();
+            if (list.is_array())
+                for (const auto& u : list) theirs |= Id(u, "id") == r.user;
+            if (theirs) {
+                Learn(r.user, Id(d, "id"), Way::Api);
+                found = !DmFor(r.user).empty();
+            }
+        }
+        if (status == 401 || status == 403) apiOff_ = true;
+        else if (status == 404) apiMiss_.insert(r.user);
+        else if (status == 429) {
+            auto wait = d.is_object() ? d.find("retry_after") : d.end();
+            double seconds = d.is_object() && wait != d.end() && wait->is_number() ? wait->get<double>() : 60;
+            if (!(seconds > 1)) seconds = 1;
+            if (seconds > 3600) seconds = 3600;
+            apiWait_ = now_ + static_cast<uint64_t>(seconds * 1000);
+        }
+        Note("chat-web-resultado", status, found ? 1 : 0);
+        Event ev;
+        ev.type = Event::DmLookup;
+        ev.arg = r.user;
+        ev.code = status;
+        ev.count = found ? 1 : 0;
+        events_.push_back(ev);
+        return;
+    }
     if (kind == Rest::DmChannels) {
         std::map<std::string, std::string> found;
         if (status == 200 && ParseDmChannels(body, found)) {
-            for (const auto& d : found) dm_[d.first] = d.second;
+            bool changed = false;
+            for (const auto& d : found) {
+                auto old = dm_.find(d.first);
+                if (old != dm_.end() && old->second == d.second) continue;
+                dm_[d.first] = d.second;
+                changed = true;
+            }
+            if (changed) SaveChats();
             Note("chats", 0, static_cast<int>(found.size()));
         } else {
             Note("chats-error", status, 0);
@@ -1097,6 +1328,7 @@ void Client::ChannelEvents(const std::string& channel, bool subscribe) {
 void Client::SetChannel(const std::string& id, const std::string& name) {
     channelId_ = id;
     channelName_ = id.empty() ? std::string() : name;
+    if (id != dmCall_) dmCall_.clear();
     if (id.empty()) members_.clear();
     if (id != subscribed_) {
         if (!subscribed_.empty()) ChannelEvents(subscribed_, false);
@@ -1124,6 +1356,7 @@ void Client::Dispatch(const std::string& evt, const void* raw) {
     } else if (evt == "VOICE_STATE_CREATE" || evt == "VOICE_STATE_UPDATE") {
         Member m;
         if (channelId_.empty() || !ParseMember(d, selfId_, m)) return;
+        if (dmCall_ == channelId_) LearnFromVoice(m.id);
         for (auto& old : members_)
             if (old.id == m.id) {
                 m.speaking = old.speaking;
@@ -1152,6 +1385,18 @@ void Client::Dispatch(const std::string& evt, const void* raw) {
         Event ev;
         ev.type = Event::Message;
         events_.push_back(ev);
+        // Solo dos identificadores: de qué chat es y quién lo escribe.
+        const std::string channel = Id(d, "channel_id");
+        const std::string author = Id(Obj(Obj(d, "message"), "author"), "id");
+        if (!channel.empty() && FindFriend(author) && DmFor(author) != channel && !notDm_.count(channel)) {
+            bool asked = false;
+            for (const auto& p : pending_) asked |= p.second.kind == Req::MessageChat && p.second.arg == channel;
+            if (!asked) {
+                Note("aviso-chat-intento", 0, static_cast<int>(dm_.size()));
+                Command("GET_CHANNEL", Dump(json{{"channel_id", channel}}),
+                        Pending{Req::MessageChat, channel, author, false, 0});
+            }
+        }
         Change();
     }
 }

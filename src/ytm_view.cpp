@@ -1,4 +1,5 @@
 #include "ytm_view.h"
+#include "lang.h"
 
 #include <algorithm>
 #include <cmath>
@@ -233,7 +234,7 @@ std::vector<Row> Carousels(const std::vector<ytm::Section>& sections) {
     for (const auto& s : sections) {
         if (s.items.empty()) continue;
         Row r;
-        r.title = s.title.empty() ? "Para ti" : s.title;
+        r.title = s.title.empty() ? std::string(lang::Utf8(lang::S_FOR_YOU)) : s.title;
         r.items = s.items;
         rows.push_back(std::move(r));
     }

@@ -16,7 +16,7 @@ x86_64-w64-mingw32-g++ -std=c++17 -O2 -w -municode \
 x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -Wextra -municode -mwindows -static -s "$@" \
     -Ithird_party/vigem/shim -Ithird_party/vigem/include -Ibuild \
     src/app_main.cpp src/input.cpp src/audio.cpp src/system.cpp src/blocker.cpp \
-    src/sounds.cpp src/sounds_synth.cpp src/custom_core.cpp src/custom_win.cpp \
+    src/capture.cpp src/winmode.cpp src/setup.cpp src/lang.cpp src/sounds.cpp src/sounds_synth.cpp src/custom_core.cpp src/custom_win.cpp \
     src/ytm.cpp src/ytm_win.cpp src/ytm_view.cpp src/discord.cpp src/discord_win.cpp \
     build/vigemclient.o build/psmenu.res.o \
     -o build/PSMenu.exe \

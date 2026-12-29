@@ -10,10 +10,10 @@ static void Setup(G::Graphics& g) {
     g.SetTextRenderingHint(G::TextRenderingHintAntiAliasGridFit);
 }
 
-static Sprite g_layL, g_layR;  // las dos columnas, enteras (se desplazan al juntar)
 static std::wstring g_sigChrome, g_sigL, g_sigR;
+static std::wstring g_sigToast, g_sigContent;
+static G::Color g_frameFrom;      // el marco de antes, para que cambie suave
 static std::vector<uint32_t> g_back;  // el fondo azul y la sombra, dibujados una sola vez
-static const float kLayerPad = 8.0f;
 static Sprite g_toastSpr;  // el aviso: va por encima de todo
 static int g_toastX = 0, g_toastY = 0;
 
@@ -38,8 +38,8 @@ static std::wstring ListSig(const std::vector<Entry>& entries, const std::vector
     for (const auto& e : entries) {
         s += L"|" + std::to_wstring(static_cast<int>(e.kind)) + e.icon + e.label + L"\x1" + e.detail + L"\x1" +
              std::to_wstring(e.value) + (e.on ? L"1" : L"0") + (e.thumb ? L"t" + g_gameIconPath : L"") +
-             (e.header ? L"h" : L"") + (e.sep ? L"s" : L"") + (e.dim ? L"d" : L"") + (e.lit ? L"l" : L"") +
-             std::to_wstring(e.badges) + e.valueText + L"\x1" + e.initial + std::to_wstring(e.dot);
+             (e.swatch >= 0 ? L"w" + std::to_wstring(e.swatch) : std::wstring()) + (e.header ? L"h" : L"") + (e.sep ? L"s" : L"") + (e.dim ? L"d" : L"") + (e.lit ? L"l" : L"") + (e.phone ? L"p" : L"") +
+             std::to_wstring(e.badges) + e.rec + e.valueText + L"\x1" + e.initial + std::to_wstring(e.dot);
         if (!e.appIcon.empty()) {
             auto icon = g_appIcons.find(e.appIcon);
             s += e.appIcon + (icon != g_appIcons.end() && icon->second ? L"I+" : L"I-");
@@ -95,6 +95,7 @@ static void RenderList(Sprite& layer, float& base, const std::vector<Entry>& ent
 static std::vector<std::pair<std::wstring, std::wstring>> MainHints(Screen& s) {
     std::vector<std::pair<std::wstring, std::wstring>> hints;
     bool root = g_stack.size() == 1;
+    if (g_tour.on && s.main) return TourHints();  // la única vez que lleva pistas
     if (s.main) return hints;  // el menú principal va limpio, como en la PS4
     {
         auto& list = ActiveList(s);
@@ -102,16 +103,16 @@ static std::vector<std::pair<std::wstring, std::wstring>> MainHints(Screen& s) {
         const Entry* cur = (sel >= 0 && sel < static_cast<int>(list.size()) && Selectable(list[sel])) ? &list[sel] : nullptr;
         if (cur) {
             if (cur->kind == Kind::Slider) {
-                hints.push_back({L"\u25C0\u25B6", L"Ajustar"});
-                hints.push_back({L"\u2715", cur->on ? L"Activar" : L"Silenciar"});
+                hints.push_back({L"\u25C0\u25B6", T(lang::S_ADJUST)});
+                hints.push_back({L"\u2715", cur->on ? T(lang::S_UNMUTE) : T(lang::S_MUTE)});
             } else if (cur->kind == Kind::Choice) {
-                hints.push_back({L"\u25C0\u25B6", L"Cambiar"});
+                hints.push_back({L"\u25C0\u25B6", T(lang::S_CHANGE)});
             } else if (cur->press) {
-                hints.push_back({L"\u2715", L"Elegir"});
+                hints.push_back({L"\u2715", cur->crossText.empty() ? std::wstring(T(lang::S_CHOOSE)) : cur->crossText});
             }
             if (cur->square) hints.push_back({L"\u25A1", cur->squareText});
         }
-        hints.push_back({L"\u25CB", root ? L"Cerrar" : L"Atrás"});
+        hints.push_back({L"\u25CB", root ? T(lang::S_CLOSE) : T(lang::S_BACK)});
     }
     return hints;
 }
@@ -164,28 +165,28 @@ static void RenderContent() {
     if (g_stack.empty() || g_w <= 0 || g_h <= 0) return;
     const size_t px = static_cast<size_t>(g_w) * g_h;
     Screen& s = g_stack.back();
-    static std::wstring toastSig;
-    const std::wstring toast = ToastText() + L"#" + std::to_wstring(g_k) + L"," + std::to_wstring(g_h);
-    if (toast != toastSig) {
-        toastSig = toast;
+    const std::wstring theme = std::to_wstring(g_theme);
+    const std::wstring toast = ToastText() + L"#" + theme + L"," + std::to_wstring(g_k) + L"," + std::to_wstring(g_h);
+    if (toast != g_sigToast) {
+        g_sigToast = toast;
         RenderToast();
         g_compose = true;
     }
-    std::wstring sig = FooterSig() + L"#" + ToastText() + L"#" + std::to_wstring(g_stack.size()) + s.title;
+    std::wstring sig = theme + L"#" + FooterSig() + L"#" + ToastText() + L"#" + std::to_wstring(g_stack.size()) + s.title;
     std::vector<std::pair<std::wstring, std::wstring>> hints;
     if (s.player) {
         sig += PlayerChromeSig();
-        static std::wstring content;  // lo que se mueve: si no cambia, no se vuelve a juntar
-        const std::wstring now = PlayerContentSig();
-        if (now != content) {
-            content = now;
+        // Lo que se mueve: si no cambia, no se vuelve a juntar.
+        const std::wstring now = theme + PlayerContentSig();
+        if (now != g_sigContent) {
+            g_sigContent = now;
             g_compose = true;
         }
     } else {
         Layout(s);
         hints = MainHints(s);
         for (const auto& h : hints) sig += L"/" + h.first + h.second;
-        const std::wstring l = ListSig(s.entries, g_slots, g_totalL) +
+        const std::wstring l = theme + ListSig(s.entries, g_slots, g_totalL) +
                                std::to_wstring(WindowBase(g_totalL, s.scroll));
         if (l != g_sigL) {
             g_sigL = l;
@@ -193,10 +194,13 @@ static void RenderContent() {
             g_compose = true;
         }
         const std::wstring r =
-            s.main ? ListSig(s.fly, g_fslots, g_totalR) + std::to_wstring(WindowBase(g_totalR, s.fscroll)) : L"";
+            !s.main ? std::wstring()
+            : g_tour.on ? theme + TourSig()
+                        : theme + ListSig(s.fly, g_fslots, g_totalR) + std::to_wstring(WindowBase(g_totalR, s.fscroll));
         if (r != g_sigR) {
             g_sigR = r;
-            if (s.main) RenderList(g_layR, g_layRBase, s.fly, g_fslots, g_totalR, s.fscroll);
+            if (s.main && g_tour.on) RenderTourCard(g_layR), g_layRBase = 0;
+            else if (s.main) g_layRIsCard = false, RenderList(g_layR, g_layRBase, s.fly, g_fslots, g_totalR, s.fscroll);
             else g_layR = Sprite();
             g_compose = true;
         }
@@ -206,9 +210,13 @@ static void RenderContent() {
     g_compose = true;
     if (g_back.size() != px) {
         g_back.assign(px, 0);
-        G::Bitmap back(g_w, g_h, g_w * 4, PixelFormat32bppPARGB, reinterpret_cast<BYTE*>(g_back.data()));
-        G::Graphics gb(&back);
-        DrawPanelBack(gb);
+        {  // todas las filas son iguales: se dibuja una y se repite (mucho más rápido)
+            G::Bitmap back(g_w, 1, g_w * 4, PixelFormat32bppPARGB, reinterpret_cast<BYTE*>(g_back.data()));
+            G::Graphics gb(&back);
+            DrawPanelBack(gb);
+        }
+        for (int y = 1; y < g_h; ++y)
+            memcpy(g_back.data() + static_cast<size_t>(y) * g_w, g_back.data(), static_cast<size_t>(g_w) * 4);
     }
     g_chrome = g_back;
     G::Bitmap bmp(g_w, g_h, g_w * 4, PixelFormat32bppPARGB, reinterpret_cast<BYTE*>(g_chrome.data()));
@@ -241,6 +249,7 @@ static G::RectF SelTargetPx() {
     if (g_stack.empty()) return G::RectF(0, 0, 0, 0);
     Screen& s = g_stack.back();
     if (s.player) return PlayerSelPx();
+    if (g_tour.on && g_tour.step == 0) return G::RectF(0, 0, 0, 0);  // la bienvenida no señala nada
     bool fly = s.main && s.focus == 1;
     const auto& list = fly ? s.fly : s.entries;
     const auto& slots = fly ? g_fslots : g_slots;
@@ -273,7 +282,13 @@ static void DrawOutline(const Canvas& c, const Clip& clip) {
     g_outlineRc = OutlineBounds(r);
     if (r.Width <= 0 || g_selA.v <= 0) return;
     const float t = std::max(2.0f, U(4.0f));
-    const G::Color white = kFrame;
+    G::Color white = kFrame;
+    if (g_transOn && g_transAll) {  // cambiando de color: el marco también se funde
+        const float t = std::max(0.0f, std::min(1.0f, g_trans.v));
+        auto mix = [t](BYTE from, BYTE to) { return static_cast<BYTE>(from + (to - from) * t + 0.5f); };
+        white = G::Color(255, mix(g_frameFrom.GetR(), kFrame.GetR()), mix(g_frameFrom.GetG(), kFrame.GetG()),
+                         mix(g_frameFrom.GetB(), kFrame.GetB()));
+    }
     const float a = g_selA.v;
     FillAA(c, r.X, r.Y, r.Width, t, white, a, clip);
     FillAA(c, r.X, r.Y + r.Height - t, r.Width, t, white, a, clip);
@@ -285,7 +300,8 @@ static void DrawOutline(const Canvas& c, const Clip& clip) {
 static void UpdateTargets() {
     if (g_stack.empty()) return;
     Screen& s = g_stack.back();
-    static std::wstring lastScreen, lastFly;
+    static std::wstring lastScreen;
+    static lang::K lastFly = lang::kNone;
     const std::wstring screen = std::to_wstring(g_stack.size()) + s.title;
     const bool newScreen = screen != lastScreen;
     lastScreen = screen;
@@ -303,6 +319,7 @@ static void UpdateTargets() {
         g_held.target = s.main && s.focus == 1 ? 1.0f : 0.0f;
         if (g_snapScene || newScreen) g_held.Snap(g_held.target);
     }
+    TourInkTargets(g_snapScene);
     lastFly = g_flyKey;
 
     const G::RectF t = SelTargetPx();
@@ -330,7 +347,7 @@ static void UpdateTargets() {
 static bool AnyMoving() {
     return g_panel.Moving() || g_selX.Moving() || g_selY.Moving() || g_selW.Moving() || g_selH.Moving() ||
            g_selA.Moving() || g_pop.Moving() || g_scrollL.Moving() || g_scrollR.Moving() || g_colFade.Moving() ||
-           g_held.Moving() || g_transOn || !g_coverFade.empty() || PlayerMoving();
+           g_held.Moving() || TourInkMoving() || g_transOn || !g_coverFade.empty() || PlayerMoving();
 }
 
 static bool StepOutline(float dt) {
@@ -350,6 +367,7 @@ static bool StepScene(float dt) {
     a |= g_scrollR.Step(dt, tau, 0.4f);
     a |= g_colFade.Step(dt, anim::kFadeTau, 0.01f);
     a |= g_held.Step(dt, anim::kFadeTau, 0.02f);
+    for (anim::Value& dim : g_tourDim) a |= dim.Step(dt, anim::kFadeTau, 0.02f);
     if (g_transOn) {
         g_trans.Step(dt, anim::kFadeTau, 0.015f);
         if (!g_trans.Moving()) g_transOn = false;
@@ -381,13 +399,17 @@ static void ComposeLists(const Canvas& out) {
     if (s.main && g_held.v > 0 && s.sel >= 0 && s.sel < static_cast<int>(g_slots.size())) {
         const Slot& sl = g_slots[s.sel];  // la opción cuya columna estás usando
         FillAA(out, U(sl.x), U(sl.y - kFrameGrow + s.scroll - g_scrollL.v), U(sl.w), U(sl.h + 2 * kFrameGrow),
-               G::Color(255, 255, 255, 255), g_held.v * kHeld.GetA() / 255.0f, clip);
+               G::Color(255, kHeld.GetR(), kHeld.GetG(), kHeld.GetB()), g_held.v * kHeld.GetA() / 255.0f, clip);
     }
     const float ox = s.main ? kLeftX - kLayerPad : kRowX - kLayerPad;
-    BlitU(out, g_layL, ox, kListTopU - kLayerPad - g_scrollL.v + g_layLBase, clip);
+    const float ly = kListTopU - kLayerPad - g_scrollL.v + g_layLBase;
+    if (s.main && g_stack.size() == 1 && TourInkDimmed()) BlitTourRows(out, s, ox, ly, clip);
+    else BlitU(out, g_layL, ox, ly, clip);
     if (s.main) {
         const float slide = g_reduced ? 0.0f : (1 - g_colFade.v) * 18.0f;
-        BlitU(out, g_layR, kRightX - kLayerPad - slide, kListTopU - kLayerPad - g_scrollR.v + g_layRBase, clipR, g_colFade.v);
+        const Clip card{0, top, right, static_cast<int>(U(FooterLineU()))};  // la tarjeta no es una lista
+        BlitU(out, g_layR, kRightX - kLayerPad - slide, kListTopU - kLayerPad - g_scrollR.v + g_layRBase,
+              g_layRIsCard ? card : clipR, g_colFade.v);
     }
     // Flechitas de "hay más": pequeñas, entre la raya y la primera fila, o bajo la última.
     auto arrow = [&](bool up, float cx, float cut) {
@@ -412,9 +434,9 @@ static void BlendTransition() {
     const int offOld = static_cast<int>(std::lround(-g_transDir * dx * t));
     const int offNew = static_cast<int>(std::lround(g_transDir * dx * (1 - t)));
     const uint32_t a = Alpha256(t);
-    const int right = std::min(g_w, static_cast<int>(U(kPanelU - 4)));
-    const int y0 = std::max(0, static_cast<int>(U(g_transTopU)));
-    const int y1 = std::min(g_h, static_cast<int>(U(g_transBottomU)));
+    const int right = g_transAll ? g_w : std::min(g_w, static_cast<int>(U(kPanelU - 4)));
+    const int y0 = g_transAll ? 0 : std::max(0, static_cast<int>(U(g_transTopU)));
+    const int y1 = g_transAll ? g_h : std::min(g_h, static_cast<int>(U(g_transBottomU)));
     const uint32_t bg = BgPixel();
     static std::vector<uint32_t> row;
     row.resize(right);
@@ -468,6 +490,44 @@ static void RefreshRect(const RECT& r) {
     const Canvas out{g_bits, g_w, g_h};
     DrawOutline(out, Clip{r.left, r.top, r.right, r.bottom});
     DrawToast(out, Clip{r.left, r.top, r.right, r.bottom});
+}
+
+// ---------------------------------------------------------------------------
+// Color del menú
+// ---------------------------------------------------------------------------
+// Cambia la paleta y tira todo lo que guarda algún color dentro. Si el menú está a
+// la vista, se funde desde lo que se ve ahora (aunque sea a medio cambiar).
+static void ApplyTheme(int index) {
+    index = theme::Clamp(index);
+    if (index == g_theme) return;
+    const bool smooth = MenuVisible() && !g_reduced && !g_flat.empty();
+    const G::Color frameNow = kFrame;
+    const float t = g_transOn && g_transAll ? std::max(0.0f, std::min(1.0f, g_trans.v)) : 1.0f;
+    auto mix = [t](BYTE from, BYTE to) { return static_cast<BYTE>(from + (to - from) * t + 0.5f); };
+    const G::Color seen(255, mix(g_frameFrom.GetR(), frameNow.GetR()), mix(g_frameFrom.GetG(), frameNow.GetG()),
+                        mix(g_frameFrom.GetB(), frameNow.GetB()));
+    g_theme = index;
+    const theme::Palette p = theme::Make(theme::kThemes[index]);
+    kBg = C(p.bg), kLine = C(p.line), kFootLine = C(p.footLine), kEdge = C(p.edge), kText = C(p.text);
+    kDim = C(p.dim), kFrame = C(p.frame), kTileBlue = C(p.tile), kSub = C(p.sub), kTrack = C(p.track);
+    kGreen = C(p.green), kRed = C(p.red), kAmber = C(p.amber), kToastBg = C(p.toastBg), kToastLine = C(p.toastLine);
+    kAvatarBg = C(p.avatar), kSep = C(p.sep), kHeld = C(p.held), kHole = C(p.hole), kSkeleton = C(p.skeleton);
+    kGray = C(p.gray), kFill = C(p.fill), kOnTile = C(p.onTile), kOnAvatar = C(p.onAvatar), kOnThumb = C(p.onThumb);
+    g_back.clear();
+    g_sigChrome.clear();
+    g_sigL.clear();
+    g_sigR.clear();
+    g_sigToast.clear();
+    g_sigContent.clear();
+    g_sprites.clear();
+    g_noteTiles.clear();
+    if (smooth) {
+        BeginTransition(0, 0, g_Hu, 0);  // solo fundido
+        g_transAll = true;
+        g_frameFrom = seen;
+    }
+    g_compose = true;
+    MarkDirty();
 }
 
 // ---------------------------------------------------------------------------

@@ -36,6 +36,7 @@ void Refresh();
 void Reopen();   // buscar mandos nuevos / quitar los desconectados (cada ~1,5 s)
 uint32_t Poll();  // botones pulsados ahora mismo (todos los mandos juntos)
 bool AnyConnected();
+bool DualSenseConnected();  // uno de verdad, no el mando Xbox virtual
 // Batería del DualSense (false si no se sabe: modo Bluetooth simple o sin mando).
 bool Battery(int& percent, bool& charging, bool& full);
 std::wstring StatusText();  // "Mando por Bluetooth", "Sin mando"...

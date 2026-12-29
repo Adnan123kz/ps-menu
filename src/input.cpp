@@ -19,6 +19,7 @@ extern "C" {
 #include <thread>
 #include <vector>
 
+#include "lang.h"
 #include "dualsense.h"
 #include "input.h"
 
@@ -238,7 +239,7 @@ ULONGLONG g_xNextCheck[4] = {};
 void LoadXInput() {
     const wchar_t* dlls[] = {L"xinput1_4.dll", L"xinput1_3.dll"};
     for (const wchar_t* name : dlls) {
-        HMODULE m = LoadLibraryW(name);
+        HMODULE m = LoadLibraryExW(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!m) continue;
         auto ex = reinterpret_cast<XInputGetStateFn>(reinterpret_cast<void*>(
             GetProcAddress(m, reinterpret_cast<LPCSTR>(static_cast<ULONG_PTR>(100)))));
@@ -300,6 +301,7 @@ void Refresh() {
         if (!it->second->alive) {
             Log(L"Mando quitado de la lista");
             StopReader(it->second.get());
+            std::lock_guard<std::mutex> lock(g_writeMutex);  // la vibración puede estar mirando la lista
             it = g_readers.erase(it);
         } else {
             ++it;
@@ -349,7 +351,10 @@ void Refresh() {
         Reader* raw = r.get();
         if (g_fullMode) RequestFullMode(raw);
         raw->thread = std::thread(ReaderLoop, raw);
-        g_readers[path] = std::move(r);
+        {
+            std::lock_guard<std::mutex> lock(g_writeMutex);
+            g_readers[path] = std::move(r);
+        }
         Log(std::wstring(L"Mando abierto: ") + (raw->bluetooth ? L"Bluetooth" : L"cable") +
             L", report de " + Num(static_cast<unsigned long>(inputLen)) + L" bytes, salida " +
             Num(static_cast<unsigned long>(outputLen)) + L" bytes");
@@ -357,9 +362,14 @@ void Refresh() {
     g_instanceIds = ids;
 }
 
-void Reopen() {
+static void StopAll() {
     for (auto& kv : g_readers) StopReader(kv.second.get());
+    std::lock_guard<std::mutex> lock(g_writeMutex);
     g_readers.clear();
+}
+
+void Reopen() {
+    StopAll();
     g_failed.clear();
     for (int i = 0; i < 4; ++i) g_xNextCheck[i] = 0;
     Refresh();
@@ -370,6 +380,12 @@ uint32_t Poll() {
     for (auto& kv : g_readers)
         if (kv.second->alive) mask |= kv.second->buttons.load();
     return mask;
+}
+
+bool DualSenseConnected() {
+    for (auto& kv : g_readers)
+        if (kv.second->alive) return true;
+    return false;
 }
 
 bool AnyConnected() {
@@ -402,17 +418,16 @@ std::wstring StatusText() {
         else cable = true;
     }
     for (int i = 0; i < 4; ++i) virt = virt || (g_xConnected[i] && i != g_ignoreSlot);
-    if (bt && cable) return L"Mando por cable y Bluetooth";
-    if (bt) return L"Mando por Bluetooth";
-    if (cable) return L"Mando por cable";
-    if (virt) return L"Mando Xbox virtual";
-    return L"Sin mando";
+    if (bt && cable) return T(lang::S_PAD_BOTH);
+    if (bt) return T(lang::S_PAD_BT);
+    if (cable) return T(lang::S_PAD_CABLE);
+    if (virt) return T(lang::S_PAD_VIRTUAL);
+    return T(lang::S_PAD_NONE);
 }
 
 void Shutdown() {
     g_listener = nullptr;
-    for (auto& kv : g_readers) StopReader(kv.second.get());
-    g_readers.clear();
+    StopAll();
 }
 
 std::vector<std::wstring> DualSenseInstanceIds() {

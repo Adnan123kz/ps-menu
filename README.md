@@ -1,92 +1,134 @@
-# PS Menu
+<p align="center"><img src="docs/img/icono.png" width="96" alt=""></p>
+<h1 align="center">PS Menu</h1>
+<p align="center">Un menú rápido para tu PC que se abre con el botón <b>PS</b> del mando, encima del juego.</p>
+<p align="center"><b>Español</b> · <a href="README.en.md">English</a> · <a href="README.de.md">Deutsch</a> · <a href="README.ca.md">Català</a></p>
 
-Menú rápido estilo consola para **Windows**: mantén pulsado el botón **PS** del mando **DualSense** y aparece un panel encima del juego, sin salir de él.
+<p align="center"><a href="https://github.com/Adnan123kz/ps-menu/raw/main/descargar/PSMenu-Instalar.exe"><img src="docs/img/descargar-es.png" width="300" alt="Descargar PS Menu para Windows"></a></p>
 
-> **Proyecto personal en desarrollo.** Lo hago para mí y lo comparto tal cual. Todavía queda mucho por pulir y puede fallar. Versión actual: **0.9.0**.
+![El menú en cuatro colores](docs/img/menu-es.png)
 
-## Qué hace
+Música, Discord, capturas, volumen y apagar el PC sin soltar el mando ni salir del juego. Gratis y de código abierto.
 
-- **Se abre encima del juego** manteniendo PS. Funciona con juegos en ventana sin bordes (en pantalla completa exclusiva puede no verse).
-- **Dos columnas**: al ponerte encima de una opción, sus opciones salen solas a la derecha.
-- **Sonido/Dispositivos**: salidas de audio, volumen general y de cada app, micrófono y mando.
-- **Música**: un mini YouTube Music dentro del menú, con tu inicio, el Top, tus playlists y la cola. Usa [Pear Desktop](https://github.com/pear-devs/pear-desktop) escondido, así que hay que tenerlo instalado.
-- **Party (Discord)**: micrófono, sonido, canales de voz y amigos. Ver los límites más abajo.
-- **Capturas**: captura de pantalla, guardar los últimos segundos y grabar (con NVIDIA o la Xbox Game Bar).
-- **Apps**: volver al juego, cambiar a otra app, cerrar o forzar el cierre.
-- **Energía**: suspender, reiniciar y apagar.
-- **Bloqueo del mando**: mientras el menú está abierto, el juego no recibe lo que pulsas.
-- **Personalizable**: pon tus propios sonidos e iconos.
+## Instalar
 
-## Requisitos
+**Necesitas** Windows 10 u 11 de 64 bits, internet y un mando DualSense conectado por Bluetooth.
 
-- Windows 10 u 11 de 64 bits.
-- Mando DualSense por **Bluetooth** (por cable todavía no está probado).
-- Opcional, para bloquear el mando al juego: [HidHide](https://github.com/nefarius/HidHide/releases) y [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases).
-- Opcional, para la música: [Pear Desktop](https://github.com/pear-devs/pear-desktop/releases).
-- Opcional, para guardar los últimos segundos: la repetición instantánea de NVIDIA o la Xbox Game Bar.
+1. [Descarga **PSMenu-Instalar.exe**](https://github.com/Adnan123kz/ps-menu/raw/main/descargar/PSMenu-Instalar.exe) y ábrelo.
+2. Si Windows dice «Windows protegió su PC», pulsa **Más información** y luego **Ejecutar de todas formas**. Sale porque el programa no lleva una firma de pago.
+3. Pulsa **Instalar** y espera. La música tarda un poco más, porque se descarga aparte.
+4. **Reinicia el PC** cuando te lo pida. Sin reiniciar, el bloqueo del mando no funciona.
+5. Mantén pulsado **PS**. La primera vez sale un tutorial de un minuto.
 
-## Cómo usarlo
+![Tres pasos del tutorial](docs/img/tutorial-es.png)
 
-Compila `PSMenu.exe` (más abajo), ábrelo y mantén **PS**. Para salir: clic derecho en el icono junto al reloj.
+## Botones
 
 | Botón | Qué hace |
 |---|---|
-| Mantener PS | Abrir el menú |
-| Cruceta | Moverte y ajustar volúmenes |
-| ✕ | Elegir |
-| ○ | Volver / cerrar |
-| □ | Pausar la música, cerrar una app o guardar un favorito |
-| L1 / R1 | Cambiar de pestaña en la música |
+| Mantener **PS** | Abrir el menú |
+| **PS** o **○** | Cerrarlo o volver atrás |
+| **Cruceta** | Moverte y cambiar valores |
+| **✕** | Elegir |
+| **□** | Pausar la música, cerrar una app o guardar un favorito |
+| **L1 / R1** | Cambiar de pestaña en la música |
 
-Los ajustes y el registro se guardan en `%LOCALAPPDATA%\PSMenu`.
+Para salir del todo: clic derecho en el icono junto al reloj → **Salir de PS Menu**.
 
-## Límites de Discord
+## Qué se instala
 
-Discord solo deja controlar la voz a apps aprobadas y a sus testers. Para usarlo con tu cuenta, crea tu propia app en [discord.com/developers](https://discord.com/developers/applications), activa **Public Client**, añade el redirect `http://127.0.0.1` y pega su Application ID en **Party → Cambiar el ID**. La lista de amigos necesita además un permiso aparte de Discord.
+El instalador te deja quitar lo que no quieras. Los drivers y el instalador de la música se descargan de su página oficial, y antes de abrirlos se comprueba que sean los originales. Pear Desktop descarga después el resto por su cuenta.
 
-PS Menu no guarda tu contraseña ni usa ninguna clave secreta. El permiso de Discord se guarda cifrado en tu PC, y tu sesión de Google se queda dentro de Pear Desktop.
+| Pieza | Para qué sirve | De quién es |
+|---|---|---|
+| **PS Menu** | El menú | Este proyecto |
+| **[HidHide](https://github.com/nefarius/HidHide)** | Esconde tu mando al juego mientras usas el menú | Nefarius |
+| **[ViGEmBus](https://github.com/nefarius/ViGEmBus)** | Le da al juego una copia del mando que PS Menu puede pausar | Nefarius |
+| **[Pear Desktop](https://github.com/pear-devs/pear-desktop)** | YouTube Music, escondido detrás del menú | pear-devs |
 
-## Sonidos e iconos propios
+Si dejas las casillas marcadas, también cambia estos ajustes: PS Menu se abre con Windows, los juegos en pantalla completa pasan a ventana sin bordes y Windows guarda los últimos 30 segundos.
 
-En **Personalizar → Iconos y sonidos** se abre la carpeta, con un `LEEME.txt` que explica todos los nombres. También se leen los sonidos de una carpeta `PSMenu-Sonidos` al lado del `.exe`.
+**Desinstalar:** Configuración de Windows → Aplicaciones → PS Menu. HidHide, ViGEmBus y Pear Desktop se quedan por si los usa otro programa; se quitan desde la misma lista. La grabación en segundo plano de Windows también sigue activada: se apaga en Juegos → Capturas.
 
-## Compilar
+## Música
 
-Se compila desde **Linux** con MinGW-w64 (sale un único `.exe` sin dependencias):
+Ve a **Música** y pulsa ✕. La primera vez se abre una ventana para iniciar sesión en YouTube Music. Después se esconde sola y ya manejas todo desde el menú: inicio, éxitos, playlists y cola.
 
-```sh
-sudo apt install g++-mingw-w64-x86-64-posix
-./build.sh        # crea build/PSMenu.exe
-./test.sh         # pruebas que se ejecutan en Linux
-./test_ytm.sh     # prueba de la música (necesita google-chrome)
-```
+## Discord
 
-## Cómo está hecho
+Discord solo deja que un programa controle tu voz si la app de Discord es tuya. Por eso **cada persona crea la suya**. Es gratis, se hace una sola vez y se tarda unos cinco minutos.
 
-| Archivo | Para qué |
+1. Entra en [discord.com/developers/applications](https://discord.com/developers/applications) con tu cuenta de Discord.
+2. Pulsa **New Application**, ponle un nombre (por ejemplo, «Mi menú»), acepta las condiciones y pulsa **Create**.
+3. Abre **OAuth2** en la lista de la izquierda:
+   - Activa **Public Client**.
+   - En **Redirects**, pulsa **Add Redirect**, escribe exactamente `http://127.0.0.1` y pulsa **Save Changes**.
+4. Abre **General Information** y pulsa **Copy** debajo de **Application ID**.
+5. Mantén **PS**, ve a **Party** y elige **Pegar el ID**.
+6. Con Discord abierto, elige **Conectar Discord** y acepta el aviso que sale en Discord.
+
+Ya puedes silenciarte, cambiar el volumen de cada persona y entrar en canales de voz.
+
+**¿No ves a tus amigos?** Discord pide un permiso aparte. En la página de tu app, abre **Discord Social SDK → Getting Started**, rellena el formulario y luego elige **Party → Amigos → Ver mis amigos**. Discord decide si lo concede.
+
+**¿Un amigo quiere usarlo?** Que siga estos mismos pasos con su cuenta. No compartas tu Application ID: con el tuyo no le funcionará.
+
+PS Menu no ve tu contraseña. El permiso que le das se guarda cifrado en tu PC y lo quitas con **Party → Opciones → Desconectar Discord**.
+
+## Guardar los últimos 30 segundos
+
+Lo hace la barra de juego de Windows. PS Menu solo pulsa el atajo por ti.
+
+1. Si dejaste marcada la casilla al instalar, ya está activado. Si no: Configuración de Windows → **Juegos** → **Capturas** → **Grabar lo que ha ocurrido**.
+2. Juega. Cuando pase algo bueno, mantén **PS** → **Capturas** → **Guardar últimos 30 s**.
+3. El vídeo está en `Vídeos\Capturas`. También lo abres desde **Capturas → Abrir la carpeta**.
+
+Solo funciona dentro de un juego o una app, no en el escritorio. Windows graba en segundo plano mientras juegas; si notas que va más lento, desactívalo en ese mismo ajuste.
+
+## Ventana sin bordes
+
+Algunos juegos usan una pantalla completa que tapa cualquier otra ventana, también este menú. La solución es la **ventana sin bordes**: se ve igual de grande, pero deja que el menú salga encima.
+
+- **Automático:** si un juego está en esa pantalla completa, PS Menu intenta cambiarlo solo.
+- **A mano:** con el juego abierto, mantén **PS**, ve a la casilla del juego y marca **Sin bordes**. Se recuerda para ese juego.
+- **Si no cambia:** elige «Ventana sin bordes» en los ajustes de vídeo del propio juego.
+
+PS Menu solo cambia la ventana desde fuera. No modifica el juego ni lee su memoria. Aun así, no puedo saber cómo reacciona cada antitrampas: en juegos online competitivos, hazlo mejor desde los ajustes del juego y pon **Personalizar → Juegos en ventana** en **Solo los que elija**. Así PS Menu no cambia ninguno por su cuenta.
+
+## Personalizar
+
+20 colores, 4 idiomas, tamaño del menú, y tus propios sonidos e iconos: **Personalizar → Iconos y sonidos** abre la carpeta, con un `LEEME.txt` que explica los nombres.
+
+![Los 20 colores](docs/img/colores.png)
+
+## Si algo no va
+
+| Problema | Prueba esto |
 |---|---|
-| `src/app_main.cpp`, `src/app_*.inc` | Ventana encima del juego, menús, dibujo y botones |
-| `src/anim.h` | Animaciones que se pueden interrumpir en cualquier momento |
-| `src/input.cpp`, `src/dualsense.h` | Lectura directa del DualSense |
-| `src/blocker.cpp` | Bloqueo del mando (HidHide y ViGEmBus) |
-| `src/audio.cpp`, `src/system.cpp` | Volumen, dispositivos, capturas, apps y energía |
-| `src/ytm*` | Conexión privada con YouTube Music y portadas |
-| `src/discord*` | Conexión con el Discord del PC |
-| `src/sounds*.cpp`, `src/custom*.cpp` | Sonidos del menú y personalización |
-| `third_party/` | [ViGEmClient](https://github.com/nefarius/ViGEmClient) y [JSON for Modern C++](https://github.com/nlohmann/json) (MIT) |
+| Mantengo PS y no pasa nada | Mira si el mando está conectado por Bluetooth y si el icono de PS Menu está junto al reloj. Cierra DS4Windows, DSX o Steam si usan el mando. |
+| El menú no se ve encima del juego | Marca [Sin bordes](#ventana-sin-bordes). |
+| El juego se mueve mientras uso el menú | Reinicia el PC. Luego: Sonido/Dispositivos → Mando → **Bloquear el mando al juego**. |
+| El juego no reconoce el mando | Cierra el juego y Steam, y ábrelos con PS Menu ya abierto. O cambia **Mando que ven los juegos** entre Xbox y PS4. |
+| Falta HidHide o ViGEmBus | Sonido/Dispositivos → Mando → **Instalar lo que falta**. |
+| No guarda los últimos 30 segundos | Activa «Grabar lo que ha ocurrido» en Windows. |
+| Otra cosa | Personalizar → **Registro para fallos** y [abre un aviso](https://github.com/Adnan123kz/ps-menu/issues) con ese archivo. |
 
-## Qué falta
+El mando por cable todavía no está probado.
 
-- Probar y pulir la lista de amigos y las llamadas de Discord.
-- Mando por cable.
-- Diseño alternativo estilo PS5.
+## ¿Es seguro?
 
-## Aviso
+- Todo el código está aquí. Puedes leerlo o [compilarlo tú](docs/DESARROLLO.md).
+- No recoge datos, no lleva publicidad y no tiene servidor propio. Solo se conecta a YouTube Music, a Discord y a las descargas de la tabla de arriba.
+- El registro para fallos no guarda tu nombre, tus mensajes ni tus amigos.
+- Para comprobar que tu descarga es la original, abre PowerShell en la carpeta y compara el resultado con [SHA256.txt](descargar/SHA256.txt):
 
-"PlayStation", "PS4", "PS5" y "DualSense" son marcas de Sony Interactive Entertainment. Este proyecto no está afiliado ni respaldado por Sony, YouTube ni Discord. Los iconos y sonidos incluidos no son los de la consola: los dibuja y genera el propio programa.
+  ```powershell
+  Get-FileHash .\PSMenu-Instalar.exe
+  ```
 
-Hecho con la ayuda de Claude (Anthropic).
+## Sobre el proyecto
 
-## Licencia
+Es un proyecto personal, hecho en mi tiempo libre con la ayuda de Claude (Anthropic). Se comparte tal cual, sin garantía. Si quieres mejorarlo, mira la [guía para desarrollar](docs/DESARROLLO.md).
 
-[MIT](LICENSE). Las librerías de `third_party` tienen sus propias licencias MIT.
+Código bajo licencia [MIT](LICENSE). Las piezas de otros tienen su [propia licencia](installer/licencias.txt).
+
+«PlayStation», «PS4» y «DualSense» son marcas de Sony Interactive Entertainment. Este proyecto no está afiliado ni respaldado por Sony, YouTube ni Discord, y no incluye sonidos, iconos ni código de la consola.

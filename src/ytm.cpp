@@ -1,4 +1,5 @@
 #include "ytm.h"
+#include "lang.h"
 
 #include "../third_party/json/json.hpp"
 
@@ -10,6 +11,8 @@ namespace {
 
 const std::string kSite = "https://music.youtube.com";
 const uint64_t kTimeoutMs = 20000;
+const uint64_t kInsistMs = 30000;  // cuánto se insiste con una página que aún no carga
+const uint64_t kRetryMs = 700;
 
 // Lectura sin sorpresas: lo que no venga o venga con otro tipo se queda vacío.
 std::string Str(const json& o, const char* key) {
@@ -182,6 +185,7 @@ void Client::Reload(const std::string& key) {
     if (it != pages_.end() && !it->second.loading) {
         it->second.at = 0;
         it->second.error.clear();
+        it->second.firstTry = it->second.retryAt = 0;
     }
     Load(key);
 }
@@ -189,7 +193,7 @@ void Client::Reload(const std::string& key) {
 void Client::Load(const std::string& key) {
     if (session_.empty() || status_ != Status::Ready) return;
     Page& page = pages_[key];
-    if (page.loading) return;
+    if (page.loading || (page.retryAt && now_ < page.retryAt)) return;
     const uint64_t keep = key == "queue" ? 2500 : (page.error.empty() ? 10 * 60 * 1000 : 10000);
     if (page.at && now_ - page.at < keep) return;
     page.loading = true;
@@ -205,15 +209,21 @@ void Client::Load(const std::string& key) {
         p.loading = false;
         p.at = now_ ? now_ : 1;
         ++revision_;
-        if (!ok) {
-            p.error = "YouTube Music no ha contestado";
-            return;
-        }
+        // Recién abierto, YouTube Music puede tardar en contestar: se insiste antes de dar error.
+        const auto failed = [&](lang::K why) {
+            if (!p.firstTry) p.firstTry = p.at;
+            if (p.sections.empty() && now_ - p.firstTry < kInsistMs) {
+                p.at = 0;
+                p.retryAt = now_ + kRetryMs;
+                return;
+            }
+            p.firstTry = p.retryAt = 0;
+            p.error = lang::Utf8(why);
+        };
+        if (!ok) return failed(lang::S_YTM_NO_ANSWER);
         const json& v = *static_cast<const json*>(raw);
-        if (v.contains("err")) {
-            p.error = "YouTube Music aún se está cargando";
-            return;
-        }
+        if (v.contains("err")) return failed(lang::S_YTM_STILL_LOADING);
+        p.firstTry = p.retryAt = 0;
         p.error.clear();
         const std::vector<Section> before = key == "queue" ? std::vector<Section>() : p.sections;
         p.sections.clear();
@@ -251,6 +261,13 @@ void Client::Tick(uint64_t now) {
     }
     for (auto& done : expired)
         if (done) done(false, nullptr);
+
+    // Páginas que se vuelven a pedir solas
+    for (auto& entry : pages_)
+        if (entry.second.retryAt && now >= entry.second.retryAt && !entry.second.loading) {
+            entry.second.retryAt = 0;
+            Load(entry.first);
+        }
 
     if (session_.empty()) {
         if (attaching_ || now < nextTargets_) return;

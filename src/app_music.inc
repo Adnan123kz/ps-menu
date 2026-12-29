@@ -38,9 +38,13 @@ static std::wstring Wide(const std::string& s) {
 }
 
 // Buscarlo mira el registro, así que se recuerda unos segundos.
+static ULONGLONG g_pearSeenAt = 0;
+
+static void ForgetPearPath() { g_pearSeenAt = 0; }
+
 static std::wstring PearPath() {
     static std::wstring cached;
-    static ULONGLONG at = 0;
+    ULONGLONG& at = g_pearSeenAt;
     const ULONGLONG now = GetTickCount64();
     if (!at || now - at > 5000) {
         cached = ytmwin::FindPear(sys::GetText(L"PearRuta"));
@@ -63,20 +67,20 @@ static bool StartEngine(bool visible) {
     g_engineError.clear();
     const std::wstring path = PearPath();
     if (path.empty()) {
-        g_engineError = L"No encuentro Pear Desktop.";
+        g_engineError = T(lang::S_NO_PEAR);
         return false;
     }
     if (ytmwin::IsRunning(path)) {  // lo has abierto tú: no se toca
         LogLine(L"Musica: Pear Desktop ya estaba abierto, no se toca");
-        g_engineError = L"Cierra YouTube Music (también junto al reloj) y pulsa Reintentar.";
-        ErrorToast(L"Cierra YouTube Music (también junto al reloj) y vuelve a pulsar", 5000);
+        g_engineError = T(lang::S_CLOSE_YTM_RETRY);
+        ErrorToast(T(lang::S_CLOSE_YTM_AGAIN), 5000);
         return false;
     }
     std::wstring error;
     if (!g_pear.Start(path, !visible, error)) {
-        LogLine(L"Musica: " + error);
+        LogLine(L"Musica: " + lang::ForLog(error));
         g_engineError = error;
-        ErrorToast(error + L". Vuelve a pulsar.", 5000);
+        ErrorToast(T(lang::S_PRESS_AGAIN_AFTER, {error}), 5000);
         return false;
     }
     LogLine(std::wstring(L"Musica: motor arrancado ") + (visible ? L"a la vista (iniciar sesion)" : L"escondido"));
@@ -105,8 +109,8 @@ static bool SignIn() {
     const std::wstring path = PearPath();
     if (path.empty()) return false;
     if (!g_pear.Started() && ytmwin::IsRunning(path)) {
-        g_engineError = L"Cierra YouTube Music (también junto al reloj) y pulsa Reintentar.";
-        ErrorToast(L"Cierra YouTube Music (también junto al reloj) y vuelve a pulsar", 5000);
+        g_engineError = T(lang::S_CLOSE_YTM_RETRY);
+        ErrorToast(T(lang::S_CLOSE_YTM_AGAIN), 5000);
         LogLine(L"Musica: Pear Desktop ya estaba abierto, no se toca");
         return false;
     }
@@ -195,7 +199,7 @@ static void PlayLast() {
     g_resumeUntil = 0;
     g_userAskedMusic = true;
     g_ytm.Play(g_last.video, g_last.playlist);
-    Toast(L"Reproduciendo: " + Wide(g_last.title));
+    Toast(T(lang::S_PLAYING, {Wide(g_last.title)}));
     LogLine(L"Musica: pedido reproducir la ultima cancion");
 }
 
@@ -218,7 +222,7 @@ static void ResumeLast() {
         if (!StartEngine(false)) return;
     }
     g_resumeUntil = GetTickCount64() + 30000;
-    Toast(L"Conectando con YouTube Music…", 4000);
+    Toast(T(lang::S_CONNECTING_YTM), 4000);
 }
 
 // La primera fila: lo que suena, lo último que escuchaste o "Elige qué escuchar".
@@ -238,11 +242,11 @@ static Entry NowRow() {
         e.cover = true;
         e.image = g_last.img;
         e.label = Wide(g_last.title);
-        e.detail = g_last.artist.empty() ? std::wstring(L"Última canción") : L"Última canción · " + Wide(g_last.artist);
+        e.detail = g_last.artist.empty() ? std::wstring(T(lang::S_LAST_SONG)) : T(lang::S_LAST_SONG_BY, {Wide(g_last.artist)});
     } else {
         e.tile = true;
         e.label = L"YouTube Music";
-        e.detail = L"Elige qué escuchar";
+        e.detail = T(lang::S_PICK_MUSIC);
     }
     return e;
 }
@@ -251,36 +255,47 @@ static Entry NowRow() {
 static std::vector<Entry> BuildMusic() {
     std::vector<Entry> v;
     if (!g_pear.Started() && PearPath().empty()) {
-        v.push_back(Action(L"\uE896", L"Descargar Pear", [] { DownloadPear(); }));
-        v.push_back(Info(L"Instálalo para ver tu YouTube Music aquí."));
+        if (g_pearSetup == PearSetup::Running) {
+            v.push_back(Info(T(lang::S_INSTALLING_YTM)));
+        } else {
+            Entry install = Action(L"\uE896", T(lang::S_INSTALL_MUSIC), [] { InstallPear(); });
+            install.detail = L"YouTube Music";
+            v.push_back(install);
+            if (g_pearSetup == PearSetup::Failed) {
+                v.push_back(Info(T(g_pearSetupWhy)));
+                v.push_back(Action(L"\uE8A7", T(lang::S_OPEN_PAGE), [] { DownloadPear(); }));
+            } else {
+                v.push_back(Info(T(lang::S_INSTALL_TO_SEE)));
+            }
+        }
         // Sin Pear: las teclas multimedia de Windows siguen sirviendo.
-        v.push_back(Action(L"\uE768", L"Reproducir", [] { sys::MediaPlayPause(); }));
-        v.push_back(Action(L"\uE893", L"Siguiente", [] { sys::MediaNext(); }));
-        v.push_back(Action(L"\uE892", L"Anterior", [] { sys::MediaPrevious(); }));
+        v.push_back(Action(L"\uE768", T(lang::S_PLAY), [] { sys::MediaPlayPause(); }));
+        v.push_back(Action(L"\uE893", T(lang::S_NEXT), [] { sys::MediaNext(); }));
+        v.push_back(Action(L"\uE892", T(lang::S_PREVIOUS), [] { sys::MediaPrevious(); }));
         return v;
     }
     v.push_back(NowRow());
     if (g_signIn) {
-        v.push_back(Info(L"Inicia sesión en la ventana de YouTube Music."));
-        v.push_back(Action(L"\uE8A7", L"Ver la ventana", [] { SignIn(); }));
+        v.push_back(Info(T(lang::S_SIGN_IN_WINDOW)));
+        v.push_back(Action(L"\uE8A7", T(lang::S_SEE_WINDOW), [] { SignIn(); }));
         return v;
     }
     const bool ready = g_pear.Started() && g_ytm.status() == ytm::Status::Ready;
-    if (!ready && (g_pear.Started() || g_startAt)) v.push_back(Info(L"Conectando con YouTube Music…"));
+    if (!ready && (g_pear.Started() || g_startAt)) v.push_back(Info(T(lang::S_CONNECTING_YTM)));
     // Lo has abierto tú fuera de PS Menu: se maneja con las teclas multimedia.
     const bool outside = !g_pear.Started() && !g_engineError.empty();
     const bool playing = MusicLoaded() && g_ytm.state().playing;
-    v.push_back(Action(playing ? L"\uE769" : L"\uE768", playing ? L"Pausar" : L"Reproducir", [outside] {
+    v.push_back(Action(playing ? L"\uE769" : L"\uE768", playing ? T(lang::S_PAUSE) : T(lang::S_PLAY), [outside] {
         if (MusicLoaded()) PlayPauseMusic();
         else if (outside) sys::MediaPlayPause();
         else ResumeLast();
     }));
-    v.push_back(Action(L"\uE893", L"Siguiente", [ready] {
+    v.push_back(Action(L"\uE893", T(lang::S_NEXT), [ready] {
         g_userAskedMusic = true;
         if (ready) g_ytm.Next();
         else sys::MediaNext();
     }));
-    v.push_back(Action(L"\uE892", L"Anterior", [ready] {
+    v.push_back(Action(L"\uE892", T(lang::S_PREVIOUS), [ready] {
         g_userAskedMusic = true;
         if (ready) g_ytm.Previous();
         else sys::MediaPrevious();
@@ -317,8 +332,8 @@ static void TickMusic(ULONGLONG now) {
                 g_startAt = now + 5000;
                 LogLine(L"Musica: un reintento automatico");
             } else {
-                g_engineError = L"YouTube Music se ha cerrado.";
-                ErrorToast(L"YouTube Music se ha cerrado. Pulsa Reintentar.");
+                g_engineError = T(lang::S_YTM_CLOSED_ITSELF);
+                ErrorToast(T(lang::S_YTM_CLOSED_RETRY));
             }
         } else {
             g_ytm.SetActive(MenuVisible() || g_signIn);
@@ -345,7 +360,7 @@ static void TickMusic(ULONGLONG now) {
                 g_showAt = 0;
                 g_pear.Hide();
                 LogLine(L"Musica: ventana escondida tras iniciar sesion");
-                Toast(L"Sesión iniciada en YouTube Music");
+                Toast(T(lang::S_SIGNED_IN));
             }
         } else if (!g_notLoggedSince) {
             g_notLoggedSince = now;
@@ -364,7 +379,7 @@ static void TickMusic(ULONGLONG now) {
             PlayLast();
         } else if (now > g_resumeUntil) {
             g_resumeUntil = 0;
-            ErrorToast(L"No se pudo reproducir. Abre YouTube Music y vuelve a pulsar.", 4000);
+            ErrorToast(T(lang::S_PLAY_FAILED), 4000);
         }
     }
     if (g_signIn && g_showAt && now >= g_showAt) {
@@ -378,7 +393,7 @@ static void TickMusic(ULONGLONG now) {
     }
     if (MenuVisible() && !g_stack.empty()) {
         Screen& s = g_stack.back();
-        if (s.main && g_flyKey == L"Música") {
+        if (s.main && g_flyKey == lang::S_MUSIC) {
             static int lastPhase = -1;
             const int phase = (g_pear.Started() ? 1 : 0) + (g_startAt ? 2 : 0) + (g_signIn ? 4 : 0) +
                               8 * static_cast<int>(g_lastSaves);

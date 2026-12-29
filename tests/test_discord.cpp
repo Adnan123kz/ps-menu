@@ -1,5 +1,5 @@
 // Pruebas del cliente de Discord contra un Discord de mentira (no usa Windows).
-// g++ -std=c++17 -Wall -Wextra tests/test_discord.cpp src/discord.cpp -o /tmp/t && /tmp/t
+// g++ -std=c++17 -Wall -Wextra tests/test_discord.cpp src/discord.cpp src/lang.cpp -o /tmp/t && /tmp/t
 #include <cstdio>
 #include <map>
 #include <string>
@@ -353,6 +353,229 @@ static json Person(const char* id, const char* name, bool mute = false) {
             {"mute", false}, {"voice_state", {{"mute", false}, {"deaf", false}, {"self_mute", mute}}}};
 }
 
+// --- Saber cuál es el chat de cada amigo (0.9.1) ---
+static const char* const kMe = "500000000000000001";
+static const std::string kDm2 = "300000000000000002";
+static const json kNoDm = {"rpc", "rpc.voice.read", "rpc.voice.write", "rpc.notifications.read", "identify",
+                           "relationships.read"};
+
+// Como tu PC: amigos y avisos sí, lista de chats no.
+static void Mine(Fake& f, const char* me = kMe) {
+    f.Start();
+    f.Grant();
+    f.Reply("AUTHENTICATE", {{"user", {{"id", me}}}, {"scopes", kNoDm}});
+    f.Reply("GET_RELATIONSHIPS", {{"relationships", {Friendly(Uid(1), "uno", "online"),
+                                                     Friendly(Uid(2), "dos", "offline")}}});
+    f.Reply("GET_SELECTED_VOICE_CHANNEL", nullptr);
+    f.c.TakeEvents();
+}
+static json Voice(const std::string& id) { return Person(id.c_str(), "x"); }
+static json DmRoom(const std::string& channel, const std::vector<std::string>& people, int type = 1) {
+    json states = json::array();
+    for (const auto& p : people) states.push_back(Voice(p));
+    return {{"id", channel}, {"name", ""}, {"type", type}, {"voice_states", states}};
+}
+static void InCall(Fake& f, const json& room) {
+    f.Event("VOICE_CHANNEL_SELECT", {{"channel_id", room["id"]}});
+    f.Reply("GET_SELECTED_VOICE_CHANNEL", room);
+}
+static int CountType(const std::vector<dc::Event>& ev, dc::Event::Type t) {
+    int n = 0;
+    for (const auto& e : ev) n += e.type == t;
+    return n;
+}
+static json Notice(const std::string& channel, const std::string& author) {
+    return {{"channel_id", channel}, {"title", "x"}, {"message", {{"content", "SECRETO"}, {"author", {{"id", author}}}}}};
+}
+static void NoSet(Fake& f) {
+    CHECK(f.Count("SET_VOICE_SETTINGS") == 0 && f.Count("SET_USER_VOICE_SETTINGS") == 0);
+}
+
+static void Chats() {
+    {  // por llamada: se ve al otro
+        Fake f;
+        Mine(f);
+        InCall(f, DmRoom(kDm, {kMe, Uid(1)}));
+        CHECK(f.c.DmFor(Uid(1)) == kDm);
+        auto notes = f.c.TakeEvents();
+        CHECK(CountType(notes, dc::Event::SaveChats) == 1 && CountType(notes, dc::Event::Learned) == 1);
+        for (const auto& e : notes) {
+            if (e.type == dc::Event::Learned) CHECK(e.arg == Uid(1) && e.name == "uno");
+            if (e.type == dc::Event::Note)  // en el registro: ni nombres ni números de nadie
+                CHECK(e.arg.empty() && e.name.empty());
+        }
+        NoSet(f);
+    }
+    {  // el amigo contesta más tarde
+        Fake f;
+        Mine(f);
+        InCall(f, DmRoom(kDm, {kMe}));
+        CHECK(f.c.DmFor(Uid(1)).empty());
+        f.Event("VOICE_STATE_CREATE", Voice(Uid(1)));
+        CHECK(f.c.DmFor(Uid(1)) == kDm);
+    }
+    {  // grupo y canal de servidor: nada, aunque haya un perfil recién abierto
+        Fake f;
+        Mine(f);
+        InCall(f, DmRoom(kDm, {kMe, Uid(1)}, 3));
+        f.Event("VOICE_STATE_CREATE", Voice(Uid(2)));
+        json guild = DmRoom(kDm2, {kMe});
+        guild["guild_id"] = "600000000000000001";
+        InCall(f, guild);
+        CHECK(f.c.chatCount() == 0);
+    }
+    {  // alguien que no es tu amigo: ni él ni el candidato
+        Fake f;
+        Mine(f);
+        InCall(f, DmRoom(kDm, {kMe, Uid(9)}));
+        CHECK(f.c.chatCount() == 0);
+    }
+    {  // sin nadie más en la llamada no se adivina; al contestar, se apunta
+        Fake f;
+        Mine(f);
+        InCall(f, DmRoom(kDm, {kMe}));
+        CHECK(f.c.chatCount() == 0);
+        f.Event("VOICE_STATE_CREATE", Voice(Uid(2)));
+        CHECK(f.c.DmFor(Uid(2)) == kDm && f.c.chatCount() == 1);
+    }
+    {  // recipients
+        Fake f;
+        Mine(f);
+        json room = DmRoom(kDm, {kMe});
+        room["recipients"] = {{{"id", Uid(2)}}};
+        InCall(f, room);
+        CHECK(f.c.DmFor(Uid(2)) == kDm && f.c.DmFor(Uid(1)).empty());
+    }
+    {  // por un mensaje
+        Fake f;
+        Mine(f);
+        f.Event("NOTIFICATION_CREATE", Notice(kDm, Uid(9)));  // no es tu amigo
+        CHECK(f.Count("GET_CHANNEL") == 0);
+        f.Event("NOTIFICATION_CREATE", Notice(kDm2, Uid(1)));  // en un grupo
+        f.Reply("GET_CHANNEL", {{"type", 3}});
+        CHECK(f.c.chatCount() == 0);
+        f.Event("NOTIFICATION_CREATE", Notice(kDm2, Uid(1)));
+        CHECK(f.Count("GET_CHANNEL") == 1);  // ya se sabe que no es privado
+        f.Event("NOTIFICATION_CREATE", Notice(kDm, Uid(1)));
+        f.Event("NOTIFICATION_CREATE", Notice(kDm, Uid(1)));
+        CHECK(f.Count("GET_CHANNEL") == 2);  // sin repetir mientras se espera
+        f.Reply("GET_CHANNEL", {{"type", 1}, {"messages", {{{"content", "SECRETO"}}}}});
+        CHECK(f.c.DmFor(Uid(1)) == kDm && f.c.ChatsJson().find("SECRETO") == std::string::npos);
+        for (const auto& e : f.c.TakeEvents())
+            CHECK(e.name.find("SECRETO") == std::string::npos && e.stage.find("SECRETO") == std::string::npos);
+        f.Event("NOTIFICATION_CREATE", Notice(kDm, Uid(1)));
+        CHECK(f.Count("GET_CHANNEL") == 2);
+        NoSet(f);
+    }
+    {  // por un chat guardado con su enlace
+        Fake f;
+        Mine(f);
+        f.c.FetchFriendName(kDm);
+        f.Reply("GET_CHANNEL", {{"type", 1}, {"recipients", {{{"id", Uid(2)}, {"username", "dos"}}}}});
+        CHECK(f.c.DmFor(Uid(2)) == kDm);
+    }
+    {  // preguntar a discord.com: hallado
+        Fake f;
+        Mine(f);
+        CHECK(f.c.LookupDm(Uid(1)));
+        auto http = Gets(f);
+        CHECK(http.size() == 1 && http[0].path == "/api/v10/users/@me/dms/" + Uid(1) && http[0].bearer == "acc1");
+        CHECK(f.c.LookupDm(Uid(1)) && Gets(f).empty());  // no se repite mientras espera
+        f.c.HttpDone(http.at(0).id, 200,
+                     json({{"type", 1}, {"id", kDm}, {"recipients", {{{"id", Uid(1)}}}}}).dump());
+        auto ev = f.events();
+        CHECK(f.c.DmFor(Uid(1)) == kDm && CountType(ev, dc::Event::Learned) == 0 &&
+              CountType(ev, dc::Event::DmLookup) == 1);
+    }
+    for (int status : {401, 403}) {  // no deja: una vez por sesión
+        Fake f;
+        Mine(f);
+        CHECK(f.c.LookupDm(Uid(1)));
+        auto http = Gets(f);
+        f.c.HttpDone(http.at(0).id, status, "{}");
+        CHECK(Gets(f).empty() && !f.c.LookupDm(Uid(1)) && !f.c.LookupDm(Uid(2)) && Gets(f).empty());
+        f.c.Disconnect();  // ni al volver a conectar Discord
+        f.Open();
+        f.Ready();
+        f.Reply("AUTHENTICATE", {{"user", {{"id", kMe}}}, {"scopes", kNoDm}});
+        CHECK(!f.c.LookupDm(Uid(2)));
+    }
+    {  // 404: solo ese amigo; 429: esperar
+        Fake f;
+        Mine(f);
+        f.c.LookupDm(Uid(1));
+        auto http = Gets(f);
+        f.c.HttpDone(http.at(0).id, 404, "{}");
+        CHECK(!f.c.LookupDm(Uid(1)) && f.c.LookupDm(Uid(2)));
+        http = Gets(f);
+        f.c.HttpDone(http.at(0).id, 429, R"({"retry_after":30.5})");
+        CHECK(Gets(f).empty() && !f.c.LookupDm(Uid(2)));
+        f.Tick(31000);
+        CHECK(f.c.LookupDm(Uid(2)));
+    }
+    {  // nadie contesta: a los 2,5 s se sigue sin él
+        Fake f;
+        Mine(f);
+        f.c.LookupDm(Uid(1));
+        auto http = Gets(f);
+        f.c.TakeEvents();
+        f.Tick(2400);
+        CHECK(f.events().empty());
+        f.Tick(200);
+        auto ev = f.events();
+        CHECK(ev.size() == 1 && ev[0].type == dc::Event::DmLookup && ev[0].count == 0 && Gets(f).empty());
+        f.c.HttpDone(http.at(0).id, 200, json({{"type", 1}, {"id", kDm}}).dump());  // tarde: se ignora
+        CHECK(f.c.chatCount() == 0);
+    }
+    {  // canal que ya no vale: se olvida y no se vuelve a preguntar
+        Fake f;
+        Mine(f);
+        InCall(f, DmRoom(kDm, {kMe, Uid(1)}));
+        f.c.TakeEvents();
+        f.c.Join(kDm, false, true);
+        f.Reply("SELECT_VOICE_CHANNEL", {{"code", 5003}}, true);
+        CHECK(f.c.DmFor(Uid(1)) == kDm);
+        f.c.TakeEvents();
+        f.c.Join(kDm, false, true);
+        f.Reply("SELECT_VOICE_CHANNEL", {{"code", 4005}}, true);
+        auto ev = f.events();
+        CHECK(f.c.DmFor(Uid(1)).empty() && CountType(ev, dc::Event::SaveChats) == 1 &&
+              CountType(ev, dc::Event::FriendFailed) == 1 && f.c.ChatsJson().empty() && !f.c.LookupDm(Uid(1)));
+    }
+    {  // abrir el chat
+        Fake f;
+        Mine(f);
+        f.c.OpenChat(kDm);
+        CHECK(f.Last("SELECT_TEXT_CHANNEL")["args"] == json({{"channel_id", kDm}}));
+        NoSet(f);
+    }
+    {  // guardar, volver a cargar, otra cuenta y desconectar
+        Fake f;
+        Mine(f);
+        InCall(f, DmRoom(kDm, {kMe, Uid(1)}));
+        const std::string saved = f.c.ChatsJson();
+        CHECK(saved.find(kDm) != std::string::npos && saved.find("uno") == std::string::npos);
+        Fake g;
+        g.c.LoadChats(saved);
+        CHECK(g.c.DmFor(Uid(1)) == kDm);
+        Mine(g);
+        CHECK(g.c.DmFor(Uid(1)) == kDm);  // la misma cuenta
+        Fake h;
+        h.c.LoadChats(saved);
+        h.Start();
+        h.Grant();
+        h.Reply("AUTHENTICATE", {{"user", {{"id", "500000000000000002"}}}, {"scopes", kNoDm}});
+        CHECK(h.c.chatCount() == 0 && CountType(h.events(), dc::Event::SaveChats) == 1 && h.c.ChatsJson().empty());
+        g.c.TakeEvents();
+        g.c.Logout();
+        auto ev = g.events();
+        CHECK(g.c.chatCount() == 0 && CountType(ev, dc::Event::SaveChats) == 1 && g.c.ChatsJson().empty());
+        g.c.LoadChats("{roto");
+        g.c.LoadChats(R"({"chats":{"abc":"1","400000000000000001":5}})");
+        CHECK(g.c.chatCount() == 0);
+    }
+}
+
 int main() {
     // PKCE: el ejemplo de la RFC 7636
     CHECK(dc::Challenge(kVerifier) == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
@@ -373,10 +596,24 @@ int main() {
         f.Feed(huge.data(), huge.size());
         CHECK(!f.Next(op, p) && f.broken());
     }
+    // El ID al arrancar y la guia
+    {
+        const std::string a = "123456789012345678", b = "223456789012345678";
+        CHECK(dc::ChooseAppId(a, b) == a);
+        CHECK(dc::ChooseAppId("", b) == b);
+        CHECK(dc::ChooseAppId("basura", b) == b);
+        CHECK(dc::ChooseAppId("", "").empty());
+        CHECK(dc::ChooseAppId("", "1234").empty());
+        CHECK(dc::GuideUrl(L"es") == "https://github.com/Adnan123kz/ps-menu/blob/main/README.md#discord");
+        CHECK(dc::GuideUrl(L"de") == "https://github.com/Adnan123kz/ps-menu/blob/main/README.de.md#discord");
+        CHECK(dc::GuideUrl(L"en") == "https://github.com/Adnan123kz/ps-menu/blob/main/README.en.md#discord");
+        CHECK(dc::GuideUrl(L"ca") == "https://github.com/Adnan123kz/ps-menu/blob/main/README.ca.md#discord");
+    }
+
     // Lo pegado
     {
         std::string id;
-        CHECK(dc::ParseAppId("  1585801807244959938\r\n", id) && id == "1585801807244959938");
+        CHECK(dc::ParseAppId("  123456789012345678\r\n", id) && id == "123456789012345678");
         CHECK(!dc::ParseAppId("1234", id));
         CHECK(!dc::ParseAppId("123456789012345678901", id));
         CHECK(!dc::ParseAppId("el id es 123456789012345678", id));
@@ -724,6 +961,7 @@ int main() {
         CHECK(musiccore::PlanCoverEviction({{"a", 40, 1, false}}, 80).empty());
     }
     Friends();
+    Chats();
     printf(failures ? "FALLO: %d de %d\n" : "OK: discord (%d fallos, %d comprobaciones)\n", failures, passed);
     return failures ? 1 : 0;
 }

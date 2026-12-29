@@ -151,7 +151,6 @@ static std::set<std::string> g_coverLow;      // traídas por adelantado: las pr
 static std::set<std::string> g_coverPinned;   // las que se están viendo
 static std::set<std::string> g_coverFailed;   // no se pudieron bajar
 static bool CoverPinned(const std::string& url);  // en app_preload.inc
-static const G::Color kHole(255, 30, 58, 134);  // hueco tranquilo mientras llega la portada
 
 static CoverEntry* CoverFind(const std::string& url, ytmwin::Priority priority = ytmwin::Priority::Visible) {
     if (url.empty()) return nullptr;
@@ -225,8 +224,9 @@ static bool CoverLoading(const std::string& url);
 static void DrawIcon(G::Graphics& g, const std::wstring& glyph, float cx, float cy, float size, const G::Color& c);
 
 // La casilla con nuestra nota, para lo que no tiene portada.
+static std::map<int, Sprite> g_noteTiles;  // llevan color dentro: ApplyTheme las tira
 static const Sprite& NoteTile(int side) {
-    static std::map<int, Sprite> made;
+    auto& made = g_noteTiles;
     auto it = made.find(side);
     if (it != made.end()) return it->second;
     return made[side] = MakeSprite(side, side, [side](G::Graphics& g) {

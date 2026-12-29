@@ -4,7 +4,7 @@
 #include "../src/sounds.h"
 namespace snd { namespace synth { std::vector<short> Make(Sound s); } }
 int main() {
-    const char* names[] = {"move","select","back","open","close","toggle","bump","fly","mover_lado","seccion","error","mensaje"};
+    const char* names[] = {"mover","elegir","abrir","cerrar","interruptor","tope","lado","seccion","error","mensaje","menu","mover_lado"};
     static_assert(sizeof(names) / sizeof(names[0]) == snd::kCount, "falta un nombre");
     int bad = 0;
     for (int i = 0; i < snd::kCount; ++i) {
@@ -40,10 +40,18 @@ int main() {
         bool ok = true;
         for (int i = 0; i < kCount; ++i) ok &= Resolve(Sound(i), 0) == kSynth;  // sin nada tuyo: los de PS Menu
         // Los cinco archivos del usuario: ningún aviso vuelve a los de PS Menu.
-        const unsigned five = bit(Move) | bit(SideMove) | bit(Section) | bit(Error) | bit(Message);
-        const int want[kCount] = {Move, SideMove, Section, Section, Section, Move, Error, Section, SideMove,
-                                  Section, Error, Message};
+        // "mover_lado" (SwapFile) solo gana al pasar de menú, nunca al ir a los lados.
+        const unsigned five = bit(Move) | bit(SwapFile) | bit(Section) | bit(Error) | bit(Message);
+        const int want[kCount] = {Move, Move, Section, Section, Move, Error, Move, Section, Error, Message,
+                                  SwapFile, SwapFile};
         for (int i = 0; i < kCount; ++i) ok &= Resolve(Sound(i), five) == want[i];
+        ok &= Resolve(SideMove, bit(SwapFile)) == kSilent && Resolve(Menu, bit(Menu) | bit(SwapFile)) == Menu &&
+              Resolve(Menu, bit(Section)) == Section && Resolve(SideMove, bit(SideMove) | bit(Move)) == SideMove;
+        // Sin nada tuyo, los generados se agrupan igual.
+        ok &= synth::Make(SideMove) == synth::Make(Move) && synth::Make(Select) == synth::Make(Move) &&
+              synth::Make(Toggle) == synth::Make(Move) && synth::Make(Open) == synth::Make(Section) &&
+              synth::Make(Close) == synth::Make(Section) && synth::Make(Bump) == synth::Make(Error) &&
+              synth::Make(Menu) != synth::Make(Move) && synth::Make(Menu) != synth::Make(Section);
         // Con cualquier mezcla de archivos: nunca los de PS Menu, y el propio manda.
         for (unsigned have = 1; have < (1u << kCount); ++have)
             for (int i = 0; i < kCount; ++i) {
@@ -58,7 +66,7 @@ int main() {
         g.Begin();
         gate &= g.Allow(Select);
         g.Begin();  // pantalla que se abre desde la misma pulsación
-        gate &= !g.Allow(Open) && !g.Allow(Close) && g.Allow(Error);
+        gate &= !g.Allow(Open) && !g.Allow(Menu) && !g.Allow(Close) && g.Allow(Error);
         g.End();
         gate &= !g.Allow(Section);
         g.End();

@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "custom.h"
+#include "lang.h"
 #include "system.h"
 
 namespace custom {
@@ -20,61 +21,6 @@ namespace custom {
 std::wstring Folder() { return sys::DataDir() + L"\\Personalizar"; }
 std::wstring SoundsFolder() { return Folder() + L"\\Sonidos"; }
 std::wstring IconsFolder() { return Folder() + L"\\Iconos"; }
-
-static const char* kReadme =
-    "PS Menu - Personalizar\r\n"
-    "======================\r\n"
-    "\r\n"
-    "Aqui puedes poner tus propios sonidos e iconos para el menu.\r\n"
-    "Los cambios se cargan la proxima vez que abras el menu.\r\n"
-    "\r\n"
-    "SONIDOS  (carpeta \"Sonidos\")\r\n"
-    "---------------------------\r\n"
-    "Si pones al menos un sonido tuyo, PS Menu no usa ninguno de los suyos.\r\n"
-    "Los de PS Menu solo suenan cuando no hay ningun sonido tuyo.\r\n"
-    "\r\n"
-    "Pon un archivo de audio con uno de estos nombres:\r\n"
-    "\r\n"
-    "  abrir         al abrir el menu\r\n"
-    "  cerrar        al cerrarlo\r\n"
-    "  mover         al moverte arriba y abajo\r\n"
-    "  mover_lado    al moverte a los lados en una fila, la barra o un deslizador\r\n"
-    "  seccion       al cambiar de columna o de pestana (L1 y R1)\r\n"
-    "  elegir        al pulsar X\r\n"
-    "  atras         al volver con O\r\n"
-    "  interruptor   al marcar una casilla o cambiar una opcion\r\n"
-    "  tope          cuando no hay mas opciones por ese lado\r\n"
-    "  error         cuando algo no se puede hacer\r\n"
-    "  mensaje       al llegar un mensaje de Discord\r\n"
-    "\r\n"
-    "Si falta uno de estos, se usa otro tuyo; si tampoco esta, no suena nada:\r\n"
-    "\r\n"
-    "  abrir, cerrar, atras y desplegar   usan  seccion\r\n"
-    "  elegir                             usa   mover_lado\r\n"
-    "  interruptor                        usa   mover\r\n"
-    "  tope                               usa   error\r\n"
-    "\r\n"
-    "Tambien puedes dejarlos en una carpeta llamada \"PSMenu-Sonidos\" al lado\r\n"
-    "del programa. Si un sonido esta en las dos, manda el de esta carpeta.\r\n"
-    "\r\n"
-    "Formatos: .wav .mp3 .m4a .wma .flac   (como maximo se usan 10 segundos)\r\n"
-    "Ejemplo:  abrir.mp3\r\n"
-    "El volumen se cambia en Personalizar > Sonidos del menu.\r\n"
-    "\r\n"
-    "ICONOS  (carpeta \"Iconos\")\r\n"
-    "-------------------------\r\n"
-    "Pon imagenes .png (mejor cuadradas y con fondo transparente) con estos nombres:\r\n"
-    "\r\n"
-    "  cerrar  forzar  sonido  musica  discord  capturas  alimentacion  ajustes\r\n"
-    "  mando  aplicaciones  ventana  microfono  altavoz  suspender  reiniciar\r\n"
-    "  reproducir  siguiente  anterior  video  grabar  candado  tamano\r\n"
-    "  tiempo  sistema  carpeta\r\n"
-    "  dispositivos  energia  personalizar  party  pausa  silencio  pantalla\r\n"
-    "  descargar  abrir  corazon  corazonlleno  mezclar  repetir  repetir1\r\n"
-    "\r\n"
-    "(Los nombres antiguos sonido, alimentacion, ajustes y discord siguen valiendo.)\r\n"
-    "\r\n"
-    "Ejemplo:  musica.png\r\n";
 
 void EnsureFolders() {
     CreateDirectoryW(sys::DataDir().c_str(), nullptr);
@@ -85,7 +31,8 @@ void EnsureFolders() {
     HANDLE f = CreateFileW(readme.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return;
     DWORD w = 0;
-    WriteFile(f, kReadme, static_cast<DWORD>(strlen(kReadme)), &w, nullptr);
+    const char* readme_text = lang::Utf8(lang::S_README);
+    WriteFile(f, readme_text, static_cast<DWORD>(strlen(readme_text)), &w, nullptr);
     CloseHandle(f);
 }
 

@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "lang.h"
 #include "audio.h"
 
 namespace audio {
@@ -321,7 +322,7 @@ std::vector<AppVolume> ListApps() {
         if (byKey.count(key)) return;  // la primera sesión de cada app manda
         AppVolume a;
         a.key = key;
-        a.name = (key == L"system") ? L"Sonidos del sistema" : FriendlyExeName(path);
+        a.name = (key == L"system") ? T(lang::S_SYSTEM_SOUNDS) : FriendlyExeName(path);
         float v = 1.0f;
         BOOL m = FALSE;
         vol->GetMasterVolume(&v);

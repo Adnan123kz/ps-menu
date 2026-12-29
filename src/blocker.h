@@ -3,8 +3,10 @@
 // queda quieta, así el juego no recibe los botones del menú.
 //
 // Usa dos drivers gratuitos: HidHide (esconde el mando real) y ViGEmBus (crea
-// el mando copia). Con HidHide moderno el mando se esconde "mientras PS Menu
-// esté abierto": si PS Menu se cierra o se cuelga, el mando real vuelve solo.
+// el mando copia). Con HidHide 1.7 o más nuevo el mando se esconde "mientras PS Menu
+// esté abierto" y vuelve solo pase lo que pase. Con versiones anteriores (la 1.5.230 es
+// la que pone el instalador) se usa su lista permanente: se limpia al cerrar, si PS Menu
+// falla, al volver a abrirlo, al entrar en Windows (RunOnce) y al desinstalar.
 #pragma once
 #include <string>
 
@@ -16,6 +18,7 @@ enum class PadType { Xbox = 0, PS4 = 1 };
 
 // Texto con qué drivers están instalados (para el registro y Ajustes).
 std::wstring DriverReport();
+bool DriversRespond();  // HidHide y ViGEmBus contestan
 
 void SetLogger(void (*log)(const std::wstring&));
 

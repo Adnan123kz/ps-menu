@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,10 @@ std::string Challenge(const std::string& verifier);
 
 // --- Lo que pega el usuario ---
 bool ParseAppId(const std::string& clipboard, std::string& id);   // 17 a 20 cifras
+// El ID que se usa al arrancar: el de ajustes; si no, el del permiso ya guardado; si no, ninguno.
+std::string ChooseAppId(const std::string& setting, const std::string& fromTokens);
+// La guía para conectar Discord, en el idioma del menú ("es", "de", "en", "ca").
+std::string GuideUrl(const std::wstring& language);
 bool ParseDmLink(const std::string& clipboard, std::string& id);  // enlace de un chat o su ID
 
 std::string FormBody(const std::vector<std::pair<std::string, std::string>>& fields);
@@ -131,6 +136,9 @@ struct Event {
         CallOk,        // has entrado en la llamada de un amigo; arg = su chat
         NoFriends,     // ningún juego de permisos con amigos ha funcionado
         Note,          // para el registro: stage, code y count (nada personal)
+        SaveChats,     // guardar (o borrar, si no queda ninguno) ChatsJson()
+        Learned,       // ya se sabe cuál es el chat de un amigo; arg = él, name = su nombre
+        DmLookup,      // contestó la búsqueda de LookupDm; arg = el amigo, count 1 = hallado
     };
     Type type = Error;
     Err err = Err::None;
@@ -169,6 +177,13 @@ public:
     int onlineFriends() const;
     void RefreshFriends();  // como mucho cada 15 s
     std::string DmFor(const std::string& user) const;
+    // Chats que ya se conocen (amigo -> chat): solo identificadores.
+    void LoadChats(const std::string& json);
+    std::string ChatsJson() const;
+    size_t chatCount() const { return dm_.size(); }
+    // Pregunta a discord.com cuál es el chat (2,5 s como mucho). false = no se puede.
+    bool LookupDm(const std::string& user);
+    void OpenChat(const std::string& channel);
     void HttpDone(int id, int status, const std::string& body);
     std::vector<HttpRequest> TakeHttp();
     std::vector<Event> TakeEvents();
@@ -203,12 +218,13 @@ public:
 private:
     enum class Req {
         Authorize, Authenticate, VoiceSettings, SetVoice, Selected, Select, Guilds, Channels,
-        ChannelPeople, FriendName, UserVoice, Subscribe, Unsubscribe, Relationships
+        ChannelPeople, FriendName, UserVoice, Subscribe, Unsubscribe, Relationships, MessageChat, SelectText
     };
-    enum class Rest { Relationships, DmChannels };
+    enum class Rest { Relationships, DmChannels, Dm };
     struct RestPending {
         Rest kind;
         uint64_t deadline = 0;
+        std::string user;
     };
     struct Pending {
         Req kind;
@@ -233,7 +249,14 @@ private:
     void Note(const char* stage, int code, int count);
     void RequestFriends();
     void RequestRest(Rest kind);
-    void RestDone(Rest kind, int status, const std::string& body);
+    void RestDone(const RestPending& r, int status, const std::string& body);
+    enum class Way { Call, Message, Link, Api };
+    bool Learn(const std::string& user, const std::string& channel, Way way);
+    void Forget(const std::string& channel, const std::string& keep, const char* stage, int code);
+    void LearnFromCall(const void* data);
+    void LearnFromVoice(const std::string& user);
+    void SaveChats();
+    const Friend* FindFriend(const std::string& user) const;
     void SetFriends(std::vector<Friend>&& list);
     void RelationshipUpdate(const void* data);
     void StartRefresh();
@@ -261,6 +284,12 @@ private:
     Friends friendsState_ = Friends::NoScope;
     bool rpcFriendsFailed_ = false;
     std::map<std::string, std::string> dm_;  // amigo -> chat directo
+    std::string owner_;                      // de qué cuenta son esos chats
+    std::string dmCall_;                     // llamada privada en la que estás
+    std::set<std::string> notDm_;            // canales con avisos que no son chats privados
+    std::set<std::string> apiMiss_;          // amigos cuyo chat no se vuelve a preguntar
+    bool apiOff_ = false;                    // discord.com no deja preguntar (hasta cerrar)
+    uint64_t apiWait_ = 0;                   // Discord pidió esperar (429)
     std::map<int, RestPending> rest_;
     uint64_t greetDeadline_ = 0;
     int nextNonce_ = 1, nextHttp_ = 1;

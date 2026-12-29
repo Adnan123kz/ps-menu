@@ -35,7 +35,7 @@ std::wstring g_customPath[kCount];
 ULONGLONG g_customTime[kCount] = {};
 unsigned g_have = 0;  // qué archivos tuyos existen (aunque alguno no se pueda leer)
 PressGate g_gate;
-const wchar_t* kNames[kCount] = {L"mover", L"elegir", L"atras", L"abrir", L"cerrar", L"interruptor", L"tope", L"desplegar", L"mover_lado", L"seccion", L"error", L"mensaje"};
+const wchar_t* kNames[kCount] = {L"mover", L"elegir", L"abrir", L"cerrar", L"interruptor", L"tope", L"lado", L"seccion", L"error", L"mensaje", L"menu", L"mover_lado"};
 const wchar_t* kExts[] = {L".wav", L".mp3", L".m4a", L".wma", L".flac", L".aac"};
 
 typedef HRESULT(WINAPI* XAudio2CreateFn)(IXAudio2**, UINT32, XAUDIO2_PROCESSOR);
@@ -216,7 +216,7 @@ std::wstring ReloadCustom(const std::wstring& folder, const std::wstring& second
             report += L" Sustitutos (ninguno de PS Menu):";
             for (int i = 0; i < kCount; ++i) {
                 const int r = Resolve(static_cast<Sound>(i), g_have);
-                if (r == i) continue;
+                if (r == i || i == SwapFile) continue;  // "mover_lado" solo es un archivo
                 report += std::wstring(L" ") + kNames[i] + (r < 0 ? L" en silencio;" : L" usa " + std::wstring(kNames[r]) + L";");
             }
         }
@@ -317,6 +317,14 @@ void Play(Sound s) {
     if (!data || !g_gate.Allow(s)) return;
     Wake();
     if (!g_xa || !g_running) return;
+    if (s != Message) {  // el de pasar de menú es largo: lo siguiente que hagas lo corta
+        int menu = 0;
+        if (Data(Menu, menu) && menu != voice && g_voices[menu].v) {
+            XAUDIO2_VOICE_STATE st = {};
+            g_voices[menu].v->GetState(&st);
+            if (st.BuffersQueued > 0) Start(g_voices[menu], std::vector<short>());
+        }
+    }
     if (s == Error)  // un error sustituye a lo que sonara al pulsar
         for (int i = 0; i < kCount; ++i) {
             XAUDIO2_VOICE_STATE st = {};

@@ -15,6 +15,8 @@
 
 #include "ViGEm/Client.h"
 #include "blocker.h"
+#include "setup.h"
+#include "lang.h"
 #include "input.h"
 #include "system.h"
 
@@ -315,6 +317,23 @@ void RemoveVirtualPad() {
     input::IgnoreXInputSlot(-1);
 }
 
+// Mientras haya un mando escondido en la lista permanente, Windows tiene el encargo de
+// soltarlo la próxima vez que se entre, por si se va la luz o se mata el programa.
+// Con PS Menu abierto, ese encargo no hace nada (mira wWinMain, "--soltar-mando").
+void ReleaseOnLogon(bool on) {
+    const wchar_t* key = L"Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce";
+    if (!on) {
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, key, L"PSMenuSoltarMando");
+        return;
+    }
+    wchar_t self[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(nullptr, self, MAX_PATH);
+    if (!n || n >= MAX_PATH) return;
+    const std::wstring line = L"\"" + std::wstring(self, n) + L"\" --soltar-mando";
+    RegSetKeyValueW(HKEY_CURRENT_USER, key, L"PSMenuSoltarMando", REG_SZ, line.c_str(),
+                    static_cast<DWORD>((line.size() + 1) * sizeof(wchar_t)));
+}
+
 // Guardar en los ajustes lo añadido a la lista permanente (por si PS Menu se cuelga).
 void SavePersistentRecord() {
     std::wstring joined;
@@ -322,6 +341,7 @@ void SavePersistentRecord() {
     WritePrivateProfileStringW(L"PSMenu", L"HidHideAnadidos", joined.c_str(),
                                (sys::DataDir() + L"\\ajustes.ini").c_str());
     sys::SetSetting(L"HidHideActivadoPorPSMenu", g_weActivated ? 1 : 0);
+    ReleaseOnLogon(!g_persistentAdded.empty() || g_weActivated);
 }
 
 std::vector<std::wstring> LoadPersistentRecord() {
@@ -474,8 +494,13 @@ std::wstring DriverReport() {
     std::lock_guard<std::mutex> lock(g_mutex);
     bool hid = HidHidePresent();
     bool vig = EnsureVigemLocked();
-    return std::wstring(L"HidHide: ") + (hid ? L"instalado" : L"NO instalado") + L"  ·  ViGEmBus: " +
-           (vig ? L"instalado" : L"NO instalado");
+    return T(hid ? lang::S_DRIVER_HIDHIDE_OK : lang::S_DRIVER_HIDHIDE_NO) + L"  ·  " +
+           T(vig ? lang::S_DRIVER_VIGEM_OK : lang::S_DRIVER_VIGEM_NO);
+}
+
+bool DriversRespond() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return HidHidePresent() && EnsureVigemLocked();
 }
 
 void SetLogger(void (*log)(const std::wstring&)) { g_log = log; }
@@ -504,7 +529,7 @@ bool Enable(PadType type, std::wstring& message) {
 
     std::wstring conflict = ConflictingProgram();
     if (!conflict.empty()) {
-        message = L"Cierra " + conflict + L" primero: hace lo mismo y chocarían";
+        message = T(lang::S_CLOSE_CONFLICT, {conflict});
         Log(L"Bloqueo: no activado, esta abierto " + conflict);
         return false;
     }
@@ -514,10 +539,16 @@ bool Enable(PadType type, std::wstring& message) {
         bool hid = HidHidePresent();
         bool vig = EnsureVigemLocked();
         if (!hid || !vig) {
-            message = !hid && !vig ? L"Faltan 2 drivers: HidHide y ViGEmBus (instala los dos y reinicia)"
-                      : !hid       ? L"Falta el driver HidHide (instálalo y reinicia)"
-                                   : L"Falta el driver ViGEmBus (instálalo y reinicia)";
-            Log(L"Bloqueo: " + message);
+            // Si lo que falta ya tiene su servicio, está puesto y solo falta reiniciar.
+            if ((hid || setup::ServiceExists(L"HidHide")) && (vig || setup::ServiceExists(L"ViGEmBus"))) {
+                message = T(lang::S_RESTART_TO_FINISH);
+                Log(L"Bloqueo: " + lang::ForLog(message));
+                return false;
+            }
+            message = !hid && !vig ? T(lang::S_MISSING_BOTH)
+                      : !hid       ? T(lang::S_MISSING_HIDHIDE)
+                                   : T(lang::S_MISSING_VIGEM);
+            Log(L"Bloqueo: " + lang::ForLog(message));
             return false;
         }
     }
@@ -526,8 +557,9 @@ bool Enable(PadType type, std::wstring& message) {
     g_hidhide = OpenHidHide();
     if (g_hidhide == INVALID_HANDLE_VALUE) {
         DWORD err = GetLastError();
-        message = err == ERROR_ACCESS_DENIED ? L"HidHide no deja usarlo (abre PS Menu como administrador)"
-                                             : L"Falta el driver HidHide (instálalo y reinicia)";
+        message = err == ERROR_ACCESS_DENIED ? T(lang::S_HIDHIDE_DENIED)
+                                             : setup::ServiceExists(L"HidHide") ? T(lang::S_RESTART_TO_FINISH)
+                                                                      : T(lang::S_MISSING_HIDHIDE);
         Log(L"Bloqueo: no se pudo abrir HidHide, error " + std::to_wstring(err));
         return false;
     }
@@ -561,14 +593,14 @@ bool Enable(PadType type, std::wstring& message) {
         std::vector<std::wstring> list;
         GetList(g_hidhide, IOCTL_GET_BLACKLIST, list);
         if (!list.empty()) {
-            message = L"HidHide está apagado y tiene otros mandos en su lista; revísalo antes";
+            message = T(lang::S_HIDHIDE_OTHERS);
             Log(L"Bloqueo: HidHide apagado con lista no vacia, no lo toco");
             CloseHandle(g_hidhide);
             g_hidhide = INVALID_HANDLE_VALUE;
             return false;
         }
         if (!SetActive(g_hidhide, true)) {
-            message = L"No se pudo encender HidHide";
+            message = T(lang::S_HIDHIDE_ON_FAILED);
             CloseHandle(g_hidhide);
             g_hidhide = INVALID_HANDLE_VALUE;
             return false;
@@ -596,7 +628,8 @@ bool Enable(PadType type, std::wstring& message) {
         err = c ? vigem_connect(c) : VIGEM_ERROR_BUS_NOT_FOUND;
         if (!VIGEM_SUCCESS(err)) {
             if (c) vigem_free(c);
-            message = L"Falta el driver ViGEmBus (instálalo y reinicia)";
+            message = setup::ServiceExists(L"ViGEmBus") ? T(lang::S_RESTART_TO_FINISH)
+                                                        : T(lang::S_MISSING_VIGEM);
             Log(L"Bloqueo: ViGEmBus no disponible, codigo " + std::to_wstring(static_cast<long>(err)));
             DisableLocked();
             return false;
@@ -607,7 +640,7 @@ bool Enable(PadType type, std::wstring& message) {
     g_target = type == PadType::Xbox ? vigem_target_x360_alloc() : vigem_target_ds4_alloc();
     err = vigem_target_add(g_client, g_target);
     if (!VIGEM_SUCCESS(err)) {
-        message = L"No se pudo crear el mando copia";
+        message = T(lang::S_NO_VIRTUAL_PAD);
         Log(L"Bloqueo: vigem_target_add fallo, codigo " + std::to_wstring(static_cast<long>(err)));
         vigem_target_free(g_target);  // nunca llegó a conectarse: se puede liberar
         g_target = nullptr;
@@ -631,7 +664,7 @@ bool Enable(PadType type, std::wstring& message) {
     // 3) Esconder el real
     g_hidden.clear();
     if (!HideNew()) {
-        message = L"HidHide no dejó esconder el mando";
+        message = T(lang::S_HIDE_FAILED);
         // Deshacer todo: sin esconder el real, el juego vería dos mandos.
         DisableLocked();
         return false;
@@ -640,7 +673,7 @@ bool Enable(PadType type, std::wstring& message) {
     input::SetFullMode(true);
     g_latchPending = true;  // lo que esté pulsado ahora no pasa al juego hasta soltarlo
     g_enabled = true;
-    message = L"Bloqueo activo. Si Steam o un juego ya estaban abiertos, ciérralos y ábrelos otra vez";
+    message = T(lang::S_BLOCK_RESTART_GAMES);
     return true;
 }
 
@@ -720,7 +753,7 @@ void OnPadState(const ds::PadState& s) {
 
 std::wstring StatusText() {
     if (!g_enabled) return L"";
-    return g_type == PadType::Xbox ? L"Bloqueo activo (Xbox)" : L"Bloqueo activo (PS4)";
+    return g_type == PadType::Xbox ? T(lang::S_BLOCK_ON_XBOX) : T(lang::S_BLOCK_ON_PS4);
 }
 
 }  // namespace blocker

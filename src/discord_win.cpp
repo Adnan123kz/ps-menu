@@ -333,12 +333,12 @@ bool SaveSecret(const std::wstring& path, const std::string& data) {
 bool LoadSecret(const std::wstring& path, std::string& data) {
     HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) return false;
-    BYTE buf[16384];
+    std::vector<BYTE> buf(256 * 1024);  // la lista de chats puede ser larga
     DWORD n = 0;
-    const bool read = ReadFile(f, buf, sizeof(buf), &n, nullptr) && n > 0 && n < sizeof(buf);
+    const bool read = ReadFile(f, buf.data(), static_cast<DWORD>(buf.size()), &n, nullptr) && n > 0 && n < buf.size();
     CloseHandle(f);
     if (!read) return false;
-    DATA_BLOB in = {n, buf}, out = {};
+    DATA_BLOB in = {n, buf.data()}, out = {};
     if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) return false;
     data.assign(reinterpret_cast<char*>(out.pbData), out.cbData);
     SecureZeroMemory(out.pbData, out.cbData);

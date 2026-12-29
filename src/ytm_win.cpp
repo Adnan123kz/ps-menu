@@ -1,4 +1,5 @@
 #include "ytm_win.h"
+#include "lang.h"
 
 #include <objbase.h>
 #include <objidl.h>
@@ -169,7 +170,7 @@ bool Player::Start(const std::wstring& exePath, bool hidden, std::wstring& error
     SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
     HANDLE childRead = nullptr, childWrite = nullptr;
     if (!CreatePipe(&childRead, &toChild_, &sa, 1 << 20) || !CreatePipe(&fromChild_, &childWrite, &sa, 1 << 20)) {
-        error = L"No se pudo crear la tubería (error " + std::to_wstring(GetLastError()) + L")";
+        error = T(lang::S_PIPE_FAILED, {std::to_wstring(GetLastError())});
         if (childRead) CloseHandle(childRead);
         Stop();
         return false;
@@ -234,7 +235,7 @@ bool Player::Start(const std::wstring& exePath, bool hidden, std::wstring& error
     CloseHandle(childRead);
     CloseHandle(childWrite);
     if (!ok) {
-        error = L"No se pudo abrir Pear Desktop (error " + std::to_wstring(code) + L")";
+        error = T(lang::S_PEAR_OPEN_FAILED, {std::to_wstring(code)});
         Stop();
         return false;
     }
